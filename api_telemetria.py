@@ -23,6 +23,8 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 import pytz
 
+from asistencias import conciliacion as conciliacion_asistencias
+from asistencias import config as config_asistencias
 from asistencias import webhook as webhook_asistencias
 import catalogo_unidades
 import EnvioMain as envio
@@ -442,6 +444,18 @@ async def ciclo_de_vida(_app: FastAPI):
             target=refrescar_periodicamente,
             args=(centros_a_refrescar(), intervalo, detener, hilos),
             name="refresco-telemetria",
+            daemon=True,
+        ).start()
+    minutos_conciliacion = config_asistencias.conciliacion_minutos()
+    if (
+        minutos_conciliacion > 0
+        and config_asistencias.cadena_conexion()
+        and config_asistencias.plantilla_formulario_id()
+    ):
+        threading.Thread(
+            target=conciliacion_asistencias.periodicamente,
+            args=(minutos_conciliacion * 60, detener),
+            name="conciliacion-asistencias",
             daemon=True,
         ).start()
     yield

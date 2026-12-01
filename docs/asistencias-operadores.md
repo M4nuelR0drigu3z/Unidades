@@ -6,13 +6,40 @@ envío llega a la API como un evento `FormSubmitted` y se guarda en SQL Server: 
 tener varias entradas y salidas en el mismo día.
 
 ```
-Driver App -> formulario -> Samsara (FormSubmitted)
-  -> POST https://telemetria.tdr.com.mx/telemetria/webhooks/samsara/asistencias
-  -> valida la firma -> guarda el evento crudo -> responde 200
-  -> en segundo plano: parsea -> asistencias.attendance_records
+Driver App -> formulario -> Samsara
+  1) webhook FormSubmitted (llega 7-10 min tarde)
+     -> POST https://telemetria.tdr.com.mx/telemetria/webhooks/samsara/asistencias
+     -> valida la firma -> guarda el evento crudo -> responde 200
+     -> en segundo plano: parsea -> asistencias.attendance_records
+  2) conciliación cada 2 min: GET /form-submissions/stream
+     -> recupera los envíos que aún no llegan y completa coordenadas y geocerca
 ```
 
 Corre dentro de la misma API de telemetría (`servidor_api.py`); no es un servicio aparte.
+
+## Conciliación
+
+El webhook de Samsara llega con 7 a 10 minutos de retraso, en desorden y sin geocerca. Si el
+endpoint está caído más que los reintentos de Samsara, el evento se pierde. La API REST
+(`/form-submissions/stream`) tiene los envíos casi al instante y sí trae la geocerca.
+
+Por eso la API corre un hilo cada `ASISTENCIAS_CONCILIACION_MINUTOS` (2) que revisa las últimas
+`ASISTENCIAS_CONCILIACION_HORAS` (6); la primera vez después de arrancar revisa 24 h. Cada ciclo:
+
+1. Procesa los eventos crudos que quedaron `pendiente`.
+2. Envíos que no están en `attendance_records`: se guardan como evento crudo con `event_id`
+   `conciliacion-<id del envío>` y `webhook_id` `conciliacion`, y se procesan igual que los del
+   webhook.
+3. Envíos ya registrados sin coordenadas o sin geocerca: se llenan solo los campos vacíos.
+
+Un envío (`form_submission_id`) se registra una sola vez: el que llegue después, webhook o
+conciliación, queda con estatus `duplicado` (índice `UQ_attendance_submission`).
+
+Para recuperar un periodo largo (por ejemplo, después de una caída del servidor):
+
+```powershell
+python scripts\conciliar_asistencias.py --horas 72
+```
 
 ## Código
 
@@ -23,7 +50,10 @@ Corre dentro de la misma API de telemetría (`servidor_api.py`); no es un servic
 | `asistencias/parser.py` | Lee el formulario: operador, tipo, hora, ubicación |
 | `asistencias/db.py` | Guarda el evento crudo, el operador y el registro de asistencia |
 | `asistencias/sql/001_schema.sql` | Esquema `asistencias` (tablas e índices) |
+| `asistencias/conciliacion.py` | Conciliación periódica con `/form-submissions/stream` |
+| `asistencias/sql/002_conciliacion_flags.sql` | Índice único por envío, recálculo de flags y vista `v_asistencias` |
 | `scripts/reprocesar_asistencias.py` | Reprocesa eventos pendientes o con error |
+| `scripts/conciliar_asistencias.py` | Conciliación manual de un periodo largo |
 
 ## Comportamiento
 
@@ -40,14 +70,20 @@ Corre dentro de la misma API de telemetría (`servidor_api.py`); no es un servic
   responden 200 sin guardarse.
 - **Otros formularios.** Con `ASISTENCIAS_FORM_TEMPLATE_ID` definido, los envíos de otras
   plantillas quedan en `webhook_events_raw` con estatus `ignorado`.
-- **Anomalías, sin bloquear.** `attendance_records.flags` marca `ENTRADA_DUPLICADA`,
-  `SALIDA_DUPLICADA` (el registro anterior del operador es del mismo tipo) o
-  `SALIDA_SIN_ENTRADA`.
+- **Anomalías, sin bloquear.** `attendance_records.flags` (separadas por coma):
+  - `ENTRADA_DUPLICADA` / `SALIDA_DUPLICADA`: el registro anterior del operador es del mismo tipo.
+  - `SALIDA_SIN_ENTRADA`: la primera marca del operador es una salida.
+  - `SIN_UBICACION`: el celular no envió coordenadas.
+
+  Se recalculan para todo el historial del operador cada vez que entra o se completa un registro,
+  en orden de `submittedAtTime` y no de llegada. Así una entrada que llega después de su salida
+  corrige la marca de la salida.
 - **Hora.** `occurred_at` es `submittedAtTime` en UTC; `local_date` y `local_time` en
   `ASISTENCIAS_ZONA_HORARIA`. La Driver App puede enviar sin conexión y más tarde, por eso
   `webhook_events_raw.received_at` guarda aparte la hora de recepción.
 
-Estatus de `webhook_events_raw.status`: `pendiente`, `procesado`, `ignorado`, `error`.
+Estatus de `webhook_events_raw.status`: `pendiente`, `procesado`, `ignorado`, `duplicado` (el
+envío ya se había registrado por la otra vía), `error`.
 
 | Código | Significado |
 |---|---|
@@ -68,15 +104,19 @@ Estatus de `webhook_events_raw.status`: `pendiente`, `procesado`, `ignorado`, `e
 | `ASISTENCIAS_CAMPO_TIPO_ETIQUETA` | `label` del campo Entrada/Salida (`Tipo de registro`). |
 | `ASISTENCIAS_VALORES_ENTRADA` / `ASISTENCIAS_VALORES_SALIDA` | Valores del campo, separados por coma (`Entrada` / `Salida`). |
 | `ASISTENCIAS_ZONA_HORARIA` | Zona para la fecha y hora local (`America/Mexico_City`). |
+| `ASISTENCIAS_CONCILIACION_MINUTOS` | Cada cuántos minutos se concilia con Samsara (2); `0` la desactiva. Necesita `ASISTENCIAS_FORM_TEMPLATE_ID` y `SAMSARA_API_TOKEN`. |
+| `ASISTENCIAS_CONCILIACION_HORAS` | Horas hacia atrás que revisa cada conciliación (6). |
 
 `ASISTENCIAS_FORM_TEMPLATE_ID` y `ASISTENCIAS_CAMPO_TIPO_ID` salen de un payload real: envíe una
 prueba del formulario y revise el evento en `webhook_events_raw.payload`.
 
 ## Puesta en marcha
 
-1. Crear la base (por ejemplo `Asistencias`) y ejecutar `asistencias/sql/001_schema.sql`. El
-   usuario de `ASISTENCIAS_DB_CONNECTION_STRING` necesita `SELECT`, `INSERT` y `UPDATE` en el
-   esquema `asistencias`.
+1. Crear la base (por ejemplo `Asistencias`) y ejecutar, con un usuario que pueda crear objetos,
+   `asistencias/sql/001_schema.sql` y `asistencias/sql/002_conciliacion_flags.sql`. El usuario de
+   `ASISTENCIAS_DB_CONNECTION_STRING` necesita `SELECT`, `INSERT` y `UPDATE` en el esquema
+   `asistencias`. Para consultar, la vista `asistencias.v_asistencias` une operador, flags, origen
+   (`webhook` o `conciliacion`) y retraso de llegada.
 2. En el servidor: `git pull`, agregar las variables `ASISTENCIAS_*` al `.env` y reiniciar la tarea
    **API Telemetria**.
 3. IIS: copiar `deploy\iis\web.config` a `C:\inetpub\wwwroot\API Telemetria`. El bloque
@@ -118,12 +158,12 @@ reintenta. Si se vuelve frecuente, revise el log de IIS.
 | Riesgo | Mitigación |
 |---|---|
 | `FormSubmitted` está en Beta y su esquema puede cambiar | Se guarda el JSON crudo; parser tolerante; reproceso |
-| Endpoint caído más tiempo que los 5 reintentos | Pendiente: conciliación diaria con la API de formularios de Samsara |
+| Endpoint caído más tiempo que los 5 reintentos | Conciliación cada 2 min; `scripts\conciliar_asistencias.py --horas N` para periodos largos |
+| El celular no envía coordenadas | La conciliación las completa si la API las tiene; si no, flag `SIN_UBICACION`. Dar a la Driver App permiso de ubicación *siempre* y *precisa* |
 | El operador olvida marcar salida | Marcas de anomalía y reporte de inconsistencias (pendiente) |
 | Datos personales (ubicación de empleados) | Acceso restringido a la base; definir tiempo de retención |
 
-Pendientes del plan original: conciliación con la API de Samsara y reporte diario de horas
-trabajadas y de operadores sin registro.
+Pendientes del plan original: reporte diario de horas trabajadas y de operadores sin registro.
 
 ## Operadores
 

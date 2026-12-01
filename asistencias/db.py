@@ -7,7 +7,7 @@ import logging
 from typing import Any
 
 from . import config, operadores
-from .parser import Asistencia, ErrorParseo, Ignorado, parsear_evento
+from .parser import ErrorParseo, Ignorado, parsear_evento
 
 log = logging.getLogger("asistencias")
 
@@ -78,23 +78,48 @@ def _operador_id(cursor, driver_id: str) -> int:
     return cursor.fetchone()[0]
 
 
-def _marca_anomalia(cursor, operador_id: int, a: Asistencia) -> str | None:
-    """Marca (sin bloquear) cuando el registro previo del operador es del mismo tipo."""
+# Flags de todo el historial del operador, en orden de submittedAtTime (no de llegada): un evento
+# que llega tarde o desordenado corrige las marcas de los registros vecinos.
+#   ENTRADA_DUPLICADA / SALIDA_DUPLICADA: el registro anterior del operador es del mismo tipo.
+#   SALIDA_SIN_ENTRADA: la primera marca del operador es una salida.
+#   SIN_UBICACION: el celular no envio coordenadas.
+SQL_RECALCULAR_FLAGS = """
+WITH r AS (
+    SELECT flags, record_type, latitude,
+           LAG(record_type) OVER (PARTITION BY operator_id ORDER BY occurred_at, id) AS previo
+    FROM asistencias.attendance_records
+    WHERE operator_id = ?
+)
+UPDATE r SET flags = STUFF(
+      CASE WHEN previo = record_type THEN ',' + record_type + '_DUPLICADA'
+           WHEN previo IS NULL AND record_type = 'SALIDA' THEN ',SALIDA_SIN_ENTRADA'
+           ELSE '' END
+    + CASE WHEN latitude IS NULL THEN ',SIN_UBICACION' ELSE '' END,
+    1, 1, '')
+"""
+
+
+def recalcular_flags(cursor, operador_id: int) -> None:
+    cursor.execute(SQL_RECALCULAR_FLAGS, operador_id)
+
+
+def _envio_registrado(cursor, form_submission_id: str | None) -> bool:
+    if not form_submission_id:
+        return False
     cursor.execute(
-        "SELECT TOP 1 record_type FROM asistencias.attendance_records "
-        "WHERE operator_id = ? AND occurred_at <= ? ORDER BY occurred_at DESC, id DESC",
-        operador_id, a.ocurrio_utc,
+        "SELECT 1 FROM asistencias.attendance_records WHERE form_submission_id = ?", form_submission_id
     )
-    previo = cursor.fetchone()
-    if previo and previo[0] == a.tipo:
-        return f"{a.tipo}_DUPLICADA"
-    if not previo and a.tipo == "SALIDA":
-        return "SALIDA_SIN_ENTRADA"
-    return None
+    return cursor.fetchone() is not None
 
 
 def procesar_evento(event_id: str) -> None:
-    """Convierte un evento crudo en registro de asistencia. Nunca lanza excepciones."""
+    """Convierte un evento crudo en registro de asistencia. Nunca lanza excepciones.
+
+    El mismo envio puede llegar por el webhook y por la conciliacion (eventos distintos); el
+    segundo queda con estatus 'duplicado'.
+    """
+    import pyodbc
+
     try:
         with conectar() as conexion:
             cursor = conexion.cursor()
@@ -115,17 +140,29 @@ def procesar_evento(event_id: str) -> None:
                 conexion.commit()
                 return
 
+            if _envio_registrado(cursor, a.form_submission_id):
+                _marcar_estatus(cursor, event_id, "duplicado", f"Envio {a.form_submission_id} ya registrado")
+                conexion.commit()
+                return
+
             operador_id = _operador_id(cursor, a.driver_id)
-            marca = _marca_anomalia(cursor, operador_id, a)
-            cursor.execute(
-                "INSERT INTO asistencias.attendance_records (event_id, operator_id, form_submission_id, "
-                "record_type, occurred_at, local_date, local_time, timezone, latitude, longitude, "
-                "geofence_id, geofence_name, address, flags) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                event_id, operador_id, a.form_submission_id, a.tipo, a.ocurrio_utc,
-                a.fecha_local, a.hora_local, a.zona_horaria, a.latitud, a.longitud,
-                a.geocerca_id, a.geocerca_nombre, a.direccion, marca,
-            )
+            try:
+                cursor.execute(
+                    "INSERT INTO asistencias.attendance_records (event_id, operator_id, form_submission_id, "
+                    "record_type, occurred_at, local_date, local_time, timezone, latitude, longitude, "
+                    "geofence_id, geofence_name, address) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    event_id, operador_id, a.form_submission_id, a.tipo, a.ocurrio_utc,
+                    a.fecha_local, a.hora_local, a.zona_horaria, a.latitud, a.longitud,
+                    a.geocerca_id, a.geocerca_nombre, a.direccion,
+                )
+            except pyodbc.IntegrityError:
+                # Webhook y conciliacion insertaron el mismo envio al mismo tiempo (UQ_attendance_submission).
+                conexion.rollback()
+                _marcar_estatus(cursor, event_id, "duplicado", f"Envio {a.form_submission_id} ya registrado")
+                conexion.commit()
+                return
+            recalcular_flags(cursor, operador_id)
             _marcar_estatus(cursor, event_id, "procesado")
             conexion.commit()
     except Exception:  # queda pendiente; se reintenta con scripts/reprocesar_asistencias.py
@@ -143,3 +180,34 @@ def eventos_pendientes(incluir_errores: bool = False) -> list[str]:
             *estatus,
         )
         return [r[0] for r in cursor.fetchall()]
+
+
+def envios_registrados(desde_utc) -> dict[str, tuple[bool, bool]]:
+    """form_submission_id -> (tiene coordenadas, tiene geocerca) de los registros desde esa fecha."""
+    with conectar() as conexion:
+        cursor = conexion.cursor()
+        cursor.execute(
+            "SELECT form_submission_id, latitude, geofence_id FROM asistencias.attendance_records "
+            "WHERE occurred_at >= ? AND form_submission_id IS NOT NULL",
+            desde_utc,
+        )
+        return {r[0]: (r[1] is not None, r[2] is not None) for r in cursor.fetchall()}
+
+
+def completar_ubicacion(form_submission_id: str, latitud, longitud, geocerca_id, geocerca_nombre) -> bool:
+    """Llena solo lo que falte (coordenadas, geocerca) y recalcula los flags del operador."""
+    with conectar() as conexion:
+        cursor = conexion.cursor()
+        cursor.execute(
+            "UPDATE asistencias.attendance_records SET "
+            "latitude = COALESCE(latitude, ?), longitude = COALESCE(longitude, ?), "
+            "geofence_id = COALESCE(geofence_id, ?), geofence_name = COALESCE(geofence_name, ?) "
+            "OUTPUT INSERTED.operator_id WHERE form_submission_id = ?",
+            latitud, longitud, geocerca_id, geocerca_nombre, form_submission_id,
+        )
+        fila = cursor.fetchone()
+        if not fila:
+            return False
+        recalcular_flags(cursor, fila[0])
+        conexion.commit()
+        return True

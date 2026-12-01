@@ -6,32 +6,17 @@ lo que tenga (o nada) y el operador se crea igual; el registro de asistencia no 
 from __future__ import annotations
 
 import logging
-import os
 from urllib.parse import quote
 
-import requests
+from . import samsara
 
 log = logging.getLogger("asistencias")
-SAMSARA_BASE_URL = "https://api.samsara.com"
 LARGO_NOMBRE = 100  # operators.name NVARCHAR(100)
 LARGO_MPP_ID = 35  # operators.employee_number NVARCHAR(35)
 
 
-def _token_samsara() -> str:
-    return (os.getenv("SAMSARA_API_TOKEN") or os.getenv("SAMSARA_TOKEN", "")).strip().removeprefix("Bearer ").strip()
-
-
 def _conductor_samsara(driver_id: str) -> dict:
-    token = _token_samsara()
-    if not token:
-        raise RuntimeError("Falta SAMSARA_API_TOKEN o SAMSARA_TOKEN")
-    respuesta = requests.get(
-        f"{SAMSARA_BASE_URL}/fleet/drivers/{quote(driver_id, safe='')}",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        timeout=10,
-    )
-    respuesta.raise_for_status()
-    return respuesta.json().get("data") or {}
+    return samsara.get(f"/fleet/drivers/{quote(driver_id, safe='')}", timeout=10).get("data") or {}
 
 
 def _nombre_tmw(mpp_id: str) -> str | None:

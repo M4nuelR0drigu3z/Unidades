@@ -1,5 +1,5 @@
 import base64
-from datetime import date, datetime, time as hora
+from datetime import date, datetime, time as hora, timezone
 import hashlib
 import hmac
 import json
@@ -11,7 +11,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 import api_telemetria as api
-from asistencias import db, operadores, parser, seguridad, webhook
+from asistencias import conciliacion, db, operadores, parser, seguridad, webhook
 
 SECRETO = base64.b64encode(b"secreto-de-prueba").decode()
 RUTA = webhook.RUTA
@@ -133,6 +133,73 @@ class AsistenciasTests(unittest.TestCase):
         with mock.patch.object(db.operadores, "datos_operador") as datos:
             self.assertEqual(db._operador_id(cursor, "50752942"), 3)
         datos.assert_not_called()
+
+    # --- procesar: un envio que ya llego por la otra via no se duplica ---
+    def _conexion_falsa(self, cursor):
+        conexion = mock.MagicMock()
+        conexion.cursor.return_value = cursor
+        contexto = mock.MagicMock()
+        contexto.__enter__.return_value = conexion
+        return conexion, contexto
+
+    def test_envio_ya_registrado_queda_duplicado(self):
+        cursor = mock.Mock()
+        cursor.fetchone.side_effect = [(json.dumps(evento()),), (1,)]  # payload; envio ya existe
+        _, contexto = self._conexion_falsa(cursor)
+        with mock.patch.object(db, "conectar", return_value=contexto):
+            db.procesar_evento("evt-1")
+        sentencias = [c.args[0] for c in cursor.execute.call_args_list]
+        self.assertFalse(any("INSERT INTO asistencias.attendance_records" in s for s in sentencias))
+        self.assertEqual(cursor.execute.call_args_list[-1].args[1:3], ("duplicado", "Envio sub-1 ya registrado"))
+
+    def test_registro_nuevo_recalcula_flags_del_operador(self):
+        cursor = mock.Mock()
+        cursor.fetchone.side_effect = [(json.dumps(evento()),), None, (3,)]  # payload; envio nuevo; operador 3
+        conexion, contexto = self._conexion_falsa(cursor)
+        with mock.patch.object(db, "conectar", return_value=contexto):
+            db.procesar_evento("evt-1")
+        sentencias = [c.args for c in cursor.execute.call_args_list]
+        self.assertEqual(sentencias[-2], (db.SQL_RECALCULAR_FLAGS, 3))
+        self.assertEqual(sentencias[-1][1], "procesado")
+        conexion.commit.assert_called_once()
+
+    # --- conciliacion con /form-submissions/stream ---
+    def _envio(self, envio_id, **extra):
+        return {**evento()["data"]["form"], "id": envio_id, "status": "completed", **extra}
+
+    def test_conciliacion_recupera_faltantes_y_completa_geocerca(self):
+        sin_geocerca = self._envio("sub-viejo", geofence={"id": "94193861", "name": "TDR QRO"})
+        completo = self._envio("sub-completo")
+        faltante = self._envio("sub-nuevo")
+        paginas = [
+            {"data": [sin_geocerca, completo], "pagination": {"hasNextPage": True, "endCursor": "c1"}},
+            {"data": [faltante, self._envio("sub-borrador", status="inProgress")],
+             "pagination": {"hasNextPage": False}},
+        ]
+        registrados = {"sub-viejo": (True, False), "sub-completo": (True, True)}
+        with mock.patch.dict(os.environ, {"ASISTENCIAS_FORM_TEMPLATE_ID": "tpl-1"}), \
+                mock.patch.object(conciliacion.samsara, "get", side_effect=paginas) as api_get, \
+                mock.patch.object(conciliacion.db, "eventos_pendientes", return_value=["evt-atorado"]), \
+                mock.patch.object(conciliacion.db, "envios_registrados", return_value=registrados), \
+                mock.patch.object(conciliacion.db, "guardar_crudo", return_value=True) as guardar, \
+                mock.patch.object(conciliacion.db, "procesar_evento") as procesar, \
+                mock.patch.object(conciliacion.db, "completar_ubicacion", return_value=True) as completar:
+            resumen = conciliacion.conciliar(6, ahora=datetime(2026, 12, 1, 19, 0, tzinfo=timezone.utc))
+
+        self.assertEqual(resumen, {"pendientes": 1, "recuperados": 1, "completados": 1})
+        self.assertEqual(api_get.call_args_list[0].args[1]["startTime"], "2026-12-01T13:00:00Z")
+        self.assertEqual(api_get.call_args_list[1].args[1]["after"], "c1")
+        guardado = guardar.call_args.args[0]
+        self.assertEqual(guardado["eventId"], "conciliacion-sub-nuevo")
+        self.assertEqual(parser.parsear_evento(guardado).form_submission_id, "sub-nuevo")
+        self.assertEqual([c.args[0] for c in procesar.call_args_list], ["evt-atorado", "conciliacion-sub-nuevo"])
+        completar.assert_called_once_with("sub-viejo", 25.67, -100.31, "94193861", "TDR QRO")
+
+    def test_conciliacion_sin_plantilla_no_corre(self):
+        with mock.patch.object(conciliacion.samsara, "get") as api_get:
+            with self.assertRaises(RuntimeError):
+                conciliacion.conciliar()
+        api_get.assert_not_called()
 
     # --- endpoint ---
     def _post(self, cuerpo: bytes, encabezados: dict[str, str]):

@@ -53,3 +53,13 @@ def valores_salida() -> list[str]:
 
 def zona_horaria() -> str:
     return _texto("ASISTENCIAS_ZONA_HORARIA", "America/Mexico_City")
+
+
+def conciliacion_minutos() -> int:
+    """Cada cuantos minutos se concilia con /form-submissions/stream; 0 la desactiva."""
+    return int(_texto("ASISTENCIAS_CONCILIACION_MINUTOS", "2") or 0)
+
+
+def conciliacion_horas() -> int:
+    """Horas hacia atras que revisa cada conciliacion."""
+    return int(_texto("ASISTENCIAS_CONCILIACION_HORAS", "6") or 6)
