@@ -23,6 +23,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 import pytz
 
+from asistencias import webhook as webhook_asistencias
 import catalogo_unidades
 import EnvioMain as envio
 
@@ -448,6 +449,8 @@ async def ciclo_de_vida(_app: FastAPI):
 
 
 app.router.lifespan_context = ciclo_de_vida
+# Webhook de asistencias de operadores (Samsara FormSubmitted); se autentica con la firma de Samsara.
+app.include_router(webhook_asistencias.router)
 
 
 @app.get("/salud")

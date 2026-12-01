@@ -79,11 +79,11 @@ class ApiTelemetriaTests(unittest.TestCase):
         operadores = {"RODMA": {"nombre": "MANUEL RODRIGUEZ", "telefono": "8112345678"}}
         con_tmw = api.unidad_a_json({"Unidad": "1", "Estatus": "RUTA", "Operador": "rodma "}, operadores)
         self.assertEqual(con_tmw["operador"], {
-            "id": "RODMA", "nombre": "MANUEL RODRIGUEZ", "telefono": "8112345678",
+            "id_operador": "RODMA", "nombre": "MANUEL RODRIGUEZ", "telefono": "8112345678",
         })
         # No esta en TMW: queda el usuario de Samsara, sin telefono.
         sin_tmw = api.unidad_a_json({"Unidad": "2", "Estatus": "RUTA", "Operador": "JIMMY"}, operadores)
-        self.assertEqual(sin_tmw["operador"], {"id": "JIMMY", "nombre": "JIMMY", "telefono": None})
+        self.assertEqual(sin_tmw["operador"], {"id_operador": "JIMMY", "nombre": "JIMMY", "telefono": None})
         sin_asignacion = api.unidad_a_json({"Unidad": "3", "Estatus": "RUTA", "Operador": ""}, operadores)
         self.assertIsNone(sin_asignacion["operador"])
 

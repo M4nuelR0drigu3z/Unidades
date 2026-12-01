@@ -46,7 +46,7 @@ Respuesta de un centro:
       "coordenadas": {"latitud": 19.631638, "longitud": -99.17491},
       "ubicacion": "Avenida Independencia, Tultitlán, MEX, 54915",
       "fecha_gps": "2026-10-05 11:29:41",
-      "operador": {"id": "LOZABN", "nombre": "ABNER URIEL LOZANO ALMAZAN", "telefono": "5512345676"}
+      "operador": {"id_operador": "LOZABN", "nombre": "ABNER URIEL LOZANO ALMAZAN", "telefono": "5512345676"}
     }
   ]
 }
@@ -223,7 +223,7 @@ Invoke-RestMethod "http://127.0.0.1:8010/telemetria/consultarEstatus?centro_oper
    > **Server Proxy Settings** > marcar **Enable proxy** y dejar **Preserve client IP in the
    following header: X-Forwarded-For** > Aplicar.
 3. Publicar la API, en una de dos formas:
-   - **Sitio propio (recomendado):** crear la carpeta `C:\inetpub\api-telemetria`, copiar
+   - **Sitio propio (recomendado):** crear la carpeta `C:\inetpub\wwwroot\API Telemetria`, copiar
      `deploy\iis\web.config` ahí y crear un sitio con esa carpeta y un enlace **https** con el
      certificado existente (puerto 443 con un nombre de host propio si el certificado lo cubre, o
      un puerto como 8443).
@@ -238,7 +238,7 @@ Invoke-RestMethod "http://127.0.0.1:8010/telemetria/consultarEstatus?centro_oper
    ```
 
 5. Documentación para clientes: copiar la carpeta `deploy\iis\documentacion` a la carpeta del
-   sitio (`C:\inetpub\api-telemetria\documentacion`). Queda en `https://<host>/documentacion/`, y
+   sitio (`C:\inetpub\wwwroot\API Telemetria\documentacion`). Queda en `https://<host>/documentacion/`, y
    la raíz del sitio redirige ahí. Es pública y no contiene claves.
 6. Si existía la regla de firewall del puerto 8010, eliminarla:
 
@@ -252,7 +252,7 @@ documentación, no la del repo: si cambió `deploy\iis\documentacion`, vuelva a 
 
 ```powershell
 Copy-Item "C:\Users\Administrator\source\repos\Unidades-1\deploy\iis\documentacion\*" `
-  "C:\inetpub\api-telemetria\documentacion\" -Recurse -Force
+  "C:\inetpub\wwwroot\API Telemetria\documentacion\" -Recurse -Force
 ```
  Revise en el log los avisos
 `Clave invalida desde` y `bloqueada`: muchas apariciones indican que alguien está probando claves.
