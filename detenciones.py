@@ -276,6 +276,10 @@ def calcular_tramo_final_detenido(gps_history, gps_actual, fecha_hora_reporte):
     puntos = sorted(puntos, key=lambda x: dp.parse(x["time"]))
 
     detenido_desde = None
+    # True solo si antes del tramo detenido hay un punto en movimiento o lejos:
+    # ese es el inicio real. Si se acaban los puntos, la unidad ya venia
+    # detenida desde antes de la ventana (comun con GPS cada hora al estar apagada).
+    inicio_encontrado = False
 
     for punto in reversed(puntos):
         try:
@@ -291,9 +295,11 @@ def calcular_tramo_final_detenido(gps_history, gps_actual, fecha_hora_reporte):
             if speed <= STOP_SPEED_MPH and distancia_actual <= STOP_RADIUS_METERS:
                 detenido_desde = punto.get("time")
             else:
+                inicio_encontrado = True
                 break
 
         except Exception:
+            inicio_encontrado = True
             break
 
     if not detenido_desde:
@@ -301,6 +307,7 @@ def calcular_tramo_final_detenido(gps_history, gps_actual, fecha_hora_reporte):
             "esta_detenido": False,
             "detenido_desde": None,
             "minutos_detenido": None,
+            "inicio_encontrado": inicio_encontrado,
             "motivo": "No hay tramo final detenido",
         }
 
@@ -313,7 +320,33 @@ def calcular_tramo_final_detenido(gps_history, gps_actual, fecha_hora_reporte):
         "esta_detenido": minutos >= MIN_STOP_MINUTES,
         "detenido_desde": detenido_desde_dt,
         "minutos_detenido": minutos,
+        "inicio_encontrado": inicio_encontrado,
         "motivo": "Tramo final detenido",
+    }
+
+
+def ajustar_detencion_sin_inicio(tramo, start_time, fecha_hora_reporte):
+    """
+    En la ultima ventana, si todo el historial esta detenido, la unidad
+    lleva al menos toda la ventana detenida: se toma el inicio de la ventana.
+    """
+
+    if tramo.get("inicio_encontrado") or not tramo.get("detenido_desde"):
+        return tramo
+
+    desde = start_time.astimezone(fecha_hora_reporte.tzinfo)
+
+    if desde >= tramo["detenido_desde"]:
+        return tramo
+
+    minutos = max(int((fecha_hora_reporte - desde).total_seconds() // 60), 0)
+
+    return {
+        **tramo,
+        "detenido_desde": desde,
+        "minutos_detenido": minutos,
+        "esta_detenido": minutos >= MIN_STOP_MINUTES,
+        "motivo": "Detenido toda la ventana",
     }
 
 
@@ -421,6 +454,7 @@ def calcular_inicio_detenido(gps_history, gps_actual, fecha_hora_reporte):
     return {
         "detenido_desde": tramo_final.get("detenido_desde"),
         "minutos_detenido": tramo_final.get("minutos_detenido"),
+        "inicio_encontrado": tramo_final.get("inicio_encontrado", False),
         "motivo": tramo_final.get("motivo"),
     }
 
@@ -538,7 +572,44 @@ def consultar_historial_gps(token, vehicle_ids, start_time, end_time, timeout=60
 
         time.sleep(0.2)
 
-    return data_total
+    return unir_historiales_por_vehiculo(data_total)
+
+
+def unir_historiales_por_vehiculo(items):
+    """
+    Samsara reparte el historial de un mismo vehiculo en varias paginas
+    (un item por pagina con el mismo id). Se unen las listas por id para
+    no quedarse solo con el ultimo tramo.
+    """
+
+    por_id = {}
+
+    for item in items:
+        vehicle_id = str(item.get("id"))
+        actual = por_id.get(vehicle_id)
+
+        if actual is None:
+            por_id[vehicle_id] = {
+                clave: (list(valor) if isinstance(valor, list) else valor)
+                for clave, valor in item.items()
+            }
+            continue
+
+        for clave, valor in item.items():
+            if isinstance(valor, list):
+                actual.setdefault(clave, [])
+                actual[clave].extend(valor)
+            elif clave not in actual:
+                actual[clave] = valor
+
+    for item in por_id.values():
+        for clave, valor in item.items():
+            if isinstance(valor, list) and all(
+                isinstance(p, dict) and p.get("time") for p in valor
+            ):
+                item[clave] = sorted(valor, key=lambda p: dp.parse(p["time"]))
+
+    return list(por_id.values())
 
 
 # ----------------------------------------------------------------------
@@ -670,6 +741,13 @@ def enriquecer_minutos_detenido(results, token, now_mx):
                 fecha_hora_reporte=now_mx,
             )
 
+            ultima_ventana = horas == VENTANAS_HORAS[-1]
+
+            if ultima_ventana:
+                tramo_final = ajustar_detencion_sin_inicio(
+                    tramo_final, start_time, now_mx
+                )
+
             print(
                 f"[Detenciones] Unidad {row.get('Unidad')} | "
                 f"Tramo final detenido={tramo_final.get('esta_detenido')} | "
@@ -696,15 +774,18 @@ def enriquecer_minutos_detenido(results, token, now_mx):
                     tolerancia_minutos=WINDOW_START_TOLERANCE_MINUTES,
                 )
 
+                inicio_encontrado = tramo_final.get("inicio_encontrado", False)
+
                 print(
                     f"[Detenciones] Unidad {row.get('Unidad')} | "
+                    f"Inicio encontrado={inicio_encontrado} | "
                     f"Pegado inicio ventana={pegado_inicio} | "
                     f"Ventana={horas}h"
                 )
 
-                # Si está pegado al inicio y aún hay ventanas mayores,
-                # no confirmamos. Seguimos buscando una ventana más amplia.
-                if pegado_inicio and horas != VENTANAS_HORAS[-1]:
+                # Si no hay un punto previo en movimiento (o esta pegado al
+                # inicio) y aun hay ventanas mayores, seguimos buscando.
+                if (pegado_inicio or not inicio_encontrado) and not ultima_ventana:
                     continue
 
                 row["_detencion_confirmada"] = True
@@ -792,6 +873,9 @@ def enriquecer_minutos_detenido(results, token, now_mx):
                 fecha_hora_reporte=now_mx,
             )
 
+            if ultima_ventana:
+                calculo = ajustar_detencion_sin_inicio(calculo, start_time, now_mx)
+
             print(
                 f"[Detenciones] Unidad {row.get('Unidad')} | "
                 f"Desde={calculo.get('detenido_desde')} | "
@@ -814,7 +898,9 @@ def enriquecer_minutos_detenido(results, token, now_mx):
                     tolerancia_minutos=WINDOW_START_TOLERANCE_MINUTES,
                 )
 
-                if pegado_inicio and horas != VENTANAS_HORAS[-1]:
+                if (
+                    pegado_inicio or not calculo.get("inicio_encontrado")
+                ) and not ultima_ventana:
                     continue
 
                 row["_detencion_confirmada"] = True

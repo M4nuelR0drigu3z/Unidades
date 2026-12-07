@@ -58,6 +58,9 @@ Respuesta de un centro:
   `DETENIDO` y `TRAFICO LENTO` como `RUTA`; el detalle sigue en el Excel y el chat del reporte.
   Las unidades vienen ordenadas con las detenidas primero.
 - `tiempo_minutos` es el tiempo detenido; `null` en `RUTA` o si aún no se pudo calcular.
+  Se busca en el historial GPS de Samsara (ventanas de 1, 3, 6, 12 y 24 h) el último punto en
+  movimiento o lejos de la posición actual. Si en 24 h no hay ninguno, vale `1440`
+  (detenida al menos 24 h).
 - `fecha_gps` es la hora de la lectura de donde salen las coordenadas (Samsara, o Logitrack si
   la unidad se rescató con Logitrack). Una unidad apagada deja de reportar, así que en las
   detenidas puede tener varios minutos o más: la posición sigue siendo la última conocida.
