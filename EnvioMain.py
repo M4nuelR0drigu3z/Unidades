@@ -130,6 +130,12 @@ def motor_logitrack(status: dict[str, Any]) -> str:
     return "ON" if texto == "1" else "OFF" if texto == "0" else ""
 
 
+def bloqueo_logitrack(status: dict[str, Any]) -> str:
+    """unit_lock de Logitrack: 1 = BLOQUEADA, 0 = DESBLOQUEADA; null u otro valor = SIN DATO."""
+    texto = str(status.get("unit_lock")).strip()
+    return "BLOQUEADA" if texto == "1" else "DESBLOQUEADA" if texto == "0" else "SIN DATO"
+
+
 def indexar_estatus_logitrack(
     statuses: Iterable[dict[str, Any]],
     now_mx: datetime,
@@ -188,6 +194,7 @@ def leer_status_logitrack(
             "Antiguedad Logitrack Min": round(antiguedad, 1) if antiguedad is not None else None,
             "Velocidad Logitrack": velocidad,
             "Motor Logitrack": motor_logitrack(status),
+            "Bloqueo Logitrack": bloqueo_logitrack(status),
             "Ubicación Logitrack": str(status.get("address") or ""),
             "Logitrack Fresco": "SI" if fresco else "NO",
         },
@@ -226,6 +233,7 @@ def enriquecer_con_logitrack(
             "Antiguedad Logitrack Min": None,
             "Velocidad Logitrack": None,
             "Motor Logitrack": "",
+            "Bloqueo Logitrack": "SIN DATO",
             "Ubicación Logitrack": "",
             "Distancia GPS Metros": None,
             "Distancia Esperada Metros": None,

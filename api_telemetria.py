@@ -276,6 +276,52 @@ def operador_json(
     }
 
 
+_logitrack: dict[str, Any] = {"momento": None, "statuses": []}
+_candado_logitrack = threading.Lock()
+
+
+def statuses_logitrack_con_cache() -> list[dict[str, Any]]:
+    """Ultimo estatus de toda la flota en Logitrack; una sola consulta para todos los centros."""
+    ttl = int(os.getenv("TELEMETRIA_CACHE_LOGITRACK_SEGUNDOS", "120"))
+    with _candado_logitrack:
+        if _logitrack["momento"] is None or time.monotonic() - _logitrack["momento"] > ttl:
+            _logitrack["statuses"] = envio.consultar_logitrack("API (bloqueo)")
+            _logitrack["momento"] = time.monotonic()
+        return _logitrack["statuses"]
+
+
+def completar_bloqueo(
+    results: list[dict[str, Any]], now_mx: datetime,
+    statuses: list[dict[str, Any]] | None = None,
+) -> None:
+    """Centros que no cruzan con Logitrack: toma solo unit_lock y su fecha, sin tocar el estatus."""
+    pendientes = [row for row in results if "Bloqueo Logitrack" not in row]
+    if not pendientes:
+        return
+    if statuses is None:
+        statuses = statuses_logitrack_con_cache()
+    indice = envio.indexar_estatus_logitrack(statuses, now_mx, {})
+    for row in pendientes:
+        status = indice.get(envio.normalizar_nombre_unidad(row.get("Unidad"), ["TDR"]))
+        if status:
+            row["Bloqueo Logitrack"] = envio.bloqueo_logitrack(status)
+            row["Fecha Logitrack"] = status.get("_fecha_logitrack")
+
+
+def bloqueo_json(row: dict[str, Any]) -> dict[str, Any]:
+    """Bloqueo (paro de motor) segun unit_lock de Logitrack y la fecha de esa lectura.
+
+    El estado es el de la ultima lectura de Logitrack aunque sea vieja; el cliente decide con
+    la fecha. Sin coincidencia en Logitrack: SIN DATO y fecha null.
+    """
+    estado = row.get("Bloqueo Logitrack") or "SIN DATO"
+    fecha = row.get("Fecha Logitrack")
+    return {
+        "estado": estado,
+        "fecha": fecha.strftime("%Y-%m-%d %H:%M:%S") if isinstance(fecha, datetime) else None,
+    }
+
+
 def unidad_a_json(
     row: dict[str, Any], operadores: dict[str, dict[str, Any]] | None = None
 ) -> dict[str, Any]:
@@ -293,6 +339,7 @@ def unidad_a_json(
         "ubicacion": str(row.get("Ubicación") or ""),
         "fecha_gps": fecha_gps(row),
         "operador": operador_json(row, operadores),
+        "bloqueo": bloqueo_json(row),
     }
 
 
@@ -308,6 +355,7 @@ def construir_respuesta_estatus(
         clave = CLAVES_RESUMEN.get(unidad["estatus"])
         if clave:
             resumen[clave] += 1
+    resumen["bloqueado"] = sum(1 for u in unidades if u["bloqueo"]["estado"] == "BLOQUEADA")
     return {
         "centro_operativo": centro_operativo,
         "fecha": now_mx.strftime("%Y-%m-%d"),
@@ -338,6 +386,7 @@ def calcular_estatus(centro_operativo: str) -> dict[str, Any]:
         # Sin TMW el estatus sigue saliendo; el operador queda solo con el usuario de Samsara.
         logging.exception("No se pudo leer el catalogo de operadores de TMW")
         operadores = {}
+    completar_bloqueo(results, now_mx)
     return construir_respuesta_estatus(nombre, results, now_mx, operadores)
 
 

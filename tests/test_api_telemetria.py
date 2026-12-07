@@ -37,11 +37,12 @@ class ApiTelemetriaTests(unittest.TestCase):
         self.assertEqual(respuesta["fecha"], "2026-10-05")
         self.assertEqual(respuesta["hora"], "11:30:07")
         self.assertEqual(respuesta["total_unidades"], 4)
-        self.assertEqual(respuesta["resumen"], {"detenido": 2, "ruta": 2})
+        self.assertEqual(respuesta["resumen"], {"detenido": 2, "ruta": 2, "bloqueado": 0})
         self.assertEqual(respuesta["unidades"][0], {
             "unidad": "1939", "estatus": "DETENIDO", "tiempo_minutos": 1435,
             "coordenadas": {"latitud": 19.631638, "longitud": -99.17491},
             "ubicacion": "Avenida Independencia", "fecha_gps": None, "operador": None,
+            "bloqueo": {"estado": "SIN DATO", "fecha": None},
         })
         # TRAFICO LENTO avanza: el cliente lo recibe como RUTA, sin tiempo.
         self.assertEqual(respuesta["unidades"][2]["estatus"], "RUTA")
@@ -86,6 +87,51 @@ class ApiTelemetriaTests(unittest.TestCase):
         self.assertEqual(sin_tmw["operador"], {"id_operador": "JIMMY", "nombre": "JIMMY", "telefono": None})
         sin_asignacion = api.unidad_a_json({"Unidad": "3", "Estatus": "RUTA", "Operador": ""}, operadores)
         self.assertIsNone(sin_asignacion["operador"])
+
+    def test_bloqueo_de_logitrack_con_fecha_de_la_lectura(self):
+        lectura = AHORA.replace(day=3, hour=13, minute=9, second=55)
+        filas = [
+            {"Unidad": "DC06", "Estatus": "DETENIDO SAMSARA", "Bloqueo Logitrack": "BLOQUEADA",
+             "Fecha Logitrack": lectura},
+            {"Unidad": "1755", "Estatus": "RUTA", "Bloqueo Logitrack": "SIN DATO",
+             "Fecha Logitrack": lectura},
+            {"Unidad": "2240", "Estatus": "RUTA"},  # sin coincidencia en Logitrack
+        ]
+        respuesta = api.construir_respuesta_estatus("EC-02", filas, AHORA)
+        self.assertEqual([u["bloqueo"] for u in respuesta["unidades"]], [
+            {"estado": "BLOQUEADA", "fecha": "2026-10-03 13:09:55"},
+            {"estado": "SIN DATO", "fecha": "2026-10-03 13:09:55"},
+            {"estado": "SIN DATO", "fecha": None},
+        ])
+        self.assertEqual(respuesta["resumen"]["bloqueado"], 1)
+
+    def test_centro_sin_cruce_toma_bloqueo_de_logitrack_sin_tocar_estatus(self):
+        statuses = [
+            {"unit_name": "DC06", "unit_lock": 1, "speed": 50, "datetime": "2026-10-05 11:20:00"},
+            {"unit_name": "1755", "unit_lock": None, "datetime": "2026-10-05 11:25:00"},
+        ]
+        filas = [
+            {"Unidad": "DC06", "Estatus": "DETENIDO SAMSARA"},
+            {"Unidad": "1755", "Estatus": "RUTA"},
+            {"Unidad": "9999", "Estatus": "RUTA"},
+            # Ya cruzada con Logitrack (EC-05): no se vuelve a llenar.
+            {"Unidad": "2240", "Estatus": "RUTA", "Bloqueo Logitrack": "DESBLOQUEADA"},
+        ]
+        api.completar_bloqueo(filas, AHORA, statuses)
+        respuesta = api.construir_respuesta_estatus("EC-02", filas, AHORA)
+        self.assertEqual([(u["estatus"], u["bloqueo"]) for u in respuesta["unidades"]], [
+            ("DETENIDO", {"estado": "BLOQUEADA", "fecha": "2026-10-05 11:20:00"}),
+            ("RUTA", {"estado": "SIN DATO", "fecha": "2026-10-05 11:25:00"}),
+            ("RUTA", {"estado": "SIN DATO", "fecha": None}),
+            ("RUTA", {"estado": "DESBLOQUEADA", "fecha": None}),
+        ])
+
+    def test_unit_lock_de_logitrack(self):
+        casos = {1: "BLOQUEADA", "1": "BLOQUEADA", 0: "DESBLOQUEADA", "0": "DESBLOQUEADA",
+                 None: "SIN DATO", "": "SIN DATO"}
+        for valor, esperado in casos.items():
+            self.assertEqual(api.envio.bloqueo_logitrack({"unit_lock": valor}), esperado, valor)
+        self.assertEqual(api.envio.bloqueo_logitrack({}), "SIN DATO")
 
     def test_telefono_solo_digitos(self):
         self.assertEqual(api.catalogo_unidades.limpiar_telefono(" 81 1234-5678 "), "8112345678")

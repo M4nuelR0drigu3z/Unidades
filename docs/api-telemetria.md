@@ -37,7 +37,7 @@ Respuesta de un centro:
   "fecha": "2026-10-05",
   "hora": "11:30:07",
   "total_unidades": 35,
-  "resumen": {"detenido": 14, "ruta": 21},
+  "resumen": {"detenido": 14, "ruta": 21, "bloqueado": 1},
   "unidades": [
     {
       "unidad": "1939",
@@ -46,7 +46,8 @@ Respuesta de un centro:
       "coordenadas": {"latitud": 19.631638, "longitud": -99.17491},
       "ubicacion": "Avenida Independencia, Tultitlán, MEX, 54915",
       "fecha_gps": "2026-10-05 11:29:41",
-      "operador": {"id_operador": "LOZABN", "nombre": "ABNER URIEL LOZANO ALMAZAN", "telefono": "5512345676"}
+      "operador": {"id_operador": "LOZABN", "nombre": "ABNER URIEL LOZANO ALMAZAN", "telefono": "5512345676"},
+      "bloqueo": {"estado": "BLOQUEADA", "fecha": "2026-10-05 11:28:12"}
     }
   ]
 }
@@ -66,6 +67,17 @@ Respuesta de un centro:
   (`mpp_currentphone`, solo dígitos; algunos tienen 8 dígitos, sin lada). Si el usuario no existe
   en TMW, o TMW no responde, `nombre` es el usuario de Samsara y `telefono` es `null`. El
   catálogo de operadores se lee cada `TELEMETRIA_CACHE_UNIDADES_SEGUNDOS` (600).
+- `bloqueo` es el paro de motor según el campo `unit_lock` de Logitrack:
+  - `estado`: `BLOQUEADA` (`unit_lock` 1), `DESBLOQUEADA` (0) o `SIN DATO` (Logitrack no lo
+    reporta o la unidad no está en Logitrack).
+  - `fecha`: hora de la lectura de Logitrack de donde sale el estado; `null` si la unidad no está
+    en Logitrack. El estado es el de la última lectura aunque sea vieja: revise la fecha antes
+    de confiar en él.
+  - `resumen.bloqueado` cuenta las unidades con estado `BLOQUEADA`.
+  - Sale en todos los centros. En los que no cruzan con Logitrack (todos menos EC-05) solo se
+    toma el bloqueo; el estatus sigue igual. Logitrack se consulta una vez para toda la flota
+    cada `TELEMETRIA_CACHE_LOGITRACK_SEGUNDOS` (120). Si Logitrack no responde, todas quedan en
+    `SIN DATO` y el estatus sale igual.
 - Las unidades omitidas por patio, geocerca o GPS viejo no aparecen, igual que en el reporte.
 
 | Código | Significado |

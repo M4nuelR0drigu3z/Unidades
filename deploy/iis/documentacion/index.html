@@ -366,7 +366,8 @@ url.searchParams.set("<span class="s">centro_operativo</span>", "<span class="s"
   "total_unidades": 35,
   "resumen": {
     "detenido": 14,
-    "ruta": 21
+    "ruta": 21,
+    "bloqueado": 1
   },
   "unidades": [
     {
@@ -380,7 +381,8 @@ url.searchParams.set("<span class="s">centro_operativo</span>", "<span class="s"
         "id_operador": "LOZABN",
         "nombre": "ABNER URIEL LOZANO ALMAZAN",
         "telefono": "5512345676"
-      }
+      },
+      "bloqueo": { "estado": "BLOQUEADA", "fecha": "2026-10-05 11:28:12" }
     },
     {
       "unidad": "1944",
@@ -389,7 +391,8 @@ url.searchParams.set("<span class="s">centro_operativo</span>", "<span class="s"
       "coordenadas": { "latitud": 19.939357, "longitud": -98.97107 },
       "ubicacion": "Autopista Arco Norte, Tolcayuca, HID, 55680",
       "fecha_gps": "2026-10-05 11:29:58",
-      "operador": null
+      "operador": null,
+      "bloqueo": { "estado": "SIN DATO", "fecha": null }
     }
   ]
 }</pre>
@@ -403,7 +406,7 @@ url.searchParams.set("<span class="s">centro_operativo</span>", "<span class="s"
             <tr><td><code>centro_operativo</code></td><td>texto</td><td>Centro operativo consultado.</td></tr>
             <tr><td><code>fecha</code>, <code>hora</code></td><td>texto</td><td>Momento en que se calculó el estatus, en hora del centro de México (<code>AAAA-MM-DD</code>, <code>HH:MM:SS</code>).</td></tr>
             <tr><td><code>total_unidades</code></td><td>entero</td><td>Número de unidades en <code>unidades</code>.</td></tr>
-            <tr><td><code>resumen</code></td><td>objeto</td><td>Conteo de unidades por estatus: <code>detenido</code> y <code>ruta</code>.</td></tr>
+            <tr><td><code>resumen</code></td><td>objeto</td><td>Conteo de unidades por estatus: <code>detenido</code> y <code>ruta</code>. <code>bloqueado</code> cuenta las unidades con <code>bloqueo.estado</code> = <code>BLOQUEADA</code> (también están contadas en su estatus).</td></tr>
             <tr><td><code>unidades[].unidad</code></td><td>texto</td><td>Número económico de la unidad. Trátalo como texto aunque sea numérico.</td></tr>
             <tr><td><code>unidades[].estatus</code></td><td>texto</td><td><code>DETENIDO</code> o <code>RUTA</code>. Ver <a href="#estatus">Qué significa cada estatus</a>.</td></tr>
             <tr><td><code>unidades[].tiempo_minutos</code></td><td>entero o <code>null</code></td><td>Minutos que lleva detenida. <code>null</code> en unidades en ruta, o si la unidad se acaba de detener y aún no hay suficiente historial para calcularlo.</td></tr>
@@ -414,6 +417,9 @@ url.searchParams.set("<span class="s">centro_operativo</span>", "<span class="s"
             <tr><td><code>unidades[].operador.id_operador</code></td><td>texto</td><td>Clave del operador.</td></tr>
             <tr><td><code>unidades[].operador.nombre</code></td><td>texto</td><td>Nombre completo. Si no está en el catálogo de operadores, trae la clave.</td></tr>
             <tr><td><code>unidades[].operador.telefono</code></td><td>texto o <code>null</code></td><td>Teléfono del operador, solo dígitos. Algunos tienen 8 dígitos (sin lada). <code>null</code> si no está registrado.</td></tr>
+            <tr><td><code>unidades[].bloqueo</code></td><td>objeto</td><td>Bloqueo (paro de motor) de la unidad. Siempre viene.</td></tr>
+            <tr><td><code>unidades[].bloqueo.estado</code></td><td>texto</td><td><code>BLOQUEADA</code>, <code>DESBLOQUEADA</code> o <code>SIN DATO</code> (el GPS no reporta el bloqueo de esa unidad).</td></tr>
+            <tr><td><code>unidades[].bloqueo.fecha</code></td><td>texto o <code>null</code></td><td>Hora de la lectura de donde sale el estado (<code>AAAA-MM-DD HH:MM:SS</code>, hora del centro de México). Es la última lectura conocida y puede ser antigua: revísela antes de confiar en el estado. <code>null</code> si no hay lectura.</td></tr>
           </tbody>
         </table>
       </div>
