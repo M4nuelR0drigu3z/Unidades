@@ -372,10 +372,12 @@ url.searchParams.set("<span class="s">centro_operativo</span>", "<span class="s"
   "unidades": [
     {
       "unidad": "1939",
+      "placas": "52AK7F",
       "estatus": "DETENIDO",
       "tiempo_minutos": 1435,
       "coordenadas": { "latitud": 19.631638, "longitud": -99.17491 },
       "ubicacion": "Avenida Independencia, Tultitlán, MEX, 54915",
+      "geocerca": "TDR MEX1",
       "fecha_gps": "2026-10-05 11:29:41",
       "operador": {
         "id_operador": "LOZABN",
@@ -386,10 +388,12 @@ url.searchParams.set("<span class="s">centro_operativo</span>", "<span class="s"
     },
     {
       "unidad": "1944",
+      "placas": "58BA9Y",
       "estatus": "RUTA",
       "tiempo_minutos": null,
       "coordenadas": { "latitud": 19.939357, "longitud": -98.97107 },
       "ubicacion": "Autopista Arco Norte, Tolcayuca, HID, 55680",
+      "geocerca": null,
       "fecha_gps": "2026-10-05 11:29:58",
       "operador": null,
       "bloqueo": { "estado": "SIN DATO", "fecha": null }
@@ -404,15 +408,17 @@ url.searchParams.set("<span class="s">centro_operativo</span>", "<span class="s"
           <thead><tr><th>Campo</th><th>Tipo</th><th>Descripción</th></tr></thead>
           <tbody>
             <tr><td><code>centro_operativo</code></td><td>texto</td><td>Centro operativo consultado.</td></tr>
-            <tr><td><code>fecha</code>, <code>hora</code></td><td>texto</td><td>Momento en que se calculó el estatus, en hora del centro de México (<code>AAAA-MM-DD</code>, <code>HH:MM:SS</code>).</td></tr>
+            <tr><td><code>fecha</code>, <code>hora</code></td><td>texto</td><td>Momento en que se calculó el estatus, en hora del centro de México (<code>AAAA-MM-DD</code>, <code>HH:MM:SS</code>). El estatus se recalcula cada 3 minutos; la posición de cada unidad puede ser más reciente (ver <code>fecha_gps</code>).</td></tr>
             <tr><td><code>total_unidades</code></td><td>entero</td><td>Número de unidades en <code>unidades</code>.</td></tr>
             <tr><td><code>resumen</code></td><td>objeto</td><td>Conteo de unidades por estatus: <code>detenido</code> y <code>ruta</code>. <code>bloqueado</code> cuenta las unidades con <code>bloqueo.estado</code> = <code>BLOQUEADA</code> (también están contadas en su estatus).</td></tr>
             <tr><td><code>unidades[].unidad</code></td><td>texto</td><td>Número económico de la unidad. Trátalo como texto aunque sea numérico.</td></tr>
+            <tr><td><code>unidades[].placas</code></td><td>texto o <code>null</code></td><td>Placas de la unidad. <code>null</code> si no están registradas.</td></tr>
             <tr><td><code>unidades[].estatus</code></td><td>texto</td><td><code>DETENIDO</code> o <code>RUTA</code>. Ver <a href="#estatus">Qué significa cada estatus</a>.</td></tr>
             <tr><td><code>unidades[].tiempo_minutos</code></td><td>entero o <code>null</code></td><td>Minutos que lleva detenida. <code>null</code> en unidades en ruta, o si la unidad se acaba de detener y aún no hay suficiente historial para calcularlo. Se consultan hasta 24 h de historial; <code>1440</code> significa detenida 24 h o más.</td></tr>
             <tr><td><code>unidades[].coordenadas</code></td><td>objeto o <code>null</code></td><td><code>latitud</code> y <code>longitud</code> en grados decimales (WGS84). <code>null</code> si no hay posición.</td></tr>
             <tr><td><code>unidades[].ubicacion</code></td><td>texto</td><td>Dirección aproximada de la última posición.</td></tr>
-            <tr><td><code>unidades[].fecha_gps</code></td><td>texto o <code>null</code></td><td>Hora en que el GPS reportó esa posición, en hora del centro de México (<code>AAAA-MM-DD HH:MM:SS</code>). Una unidad detenida con el motor apagado reporta con menos frecuencia, así que su <code>fecha_gps</code> puede ser anterior: la posición sigue siendo la última conocida.</td></tr>
+            <tr><td><code>unidades[].geocerca</code></td><td>texto o <code>null</code></td><td>Nombre de la geocerca (base, patio, instalación de cliente, caseta…) en la que está la unidad, por ejemplo <code>"TDR MEX1"</code>. <code>null</code> si no está dentro de ninguna.</td></tr>
+            <tr><td><code>unidades[].fecha_gps</code></td><td>texto o <code>null</code></td><td>Hora en que el GPS reportó esa posición, en hora del centro de México (<code>AAAA-MM-DD HH:MM:SS</code>). <code>coordenadas</code>, <code>ubicacion</code>, <code>geocerca</code> y <code>fecha_gps</code> se actualizan cada 30 segundos aproximadamente, sin esperar al siguiente cálculo del estatus. Una unidad detenida con el motor apagado reporta con menos frecuencia, así que su <code>fecha_gps</code> puede ser anterior: la posición sigue siendo la última conocida.</td></tr>
             <tr><td><code>unidades[].operador</code></td><td>objeto o <code>null</code></td><td>Operador asignado a la unidad en las últimas 24 horas. <code>null</code> si no tiene asignación.</td></tr>
             <tr><td><code>unidades[].operador.id_operador</code></td><td>texto</td><td>Clave del operador.</td></tr>
             <tr><td><code>unidades[].operador.nombre</code></td><td>texto</td><td>Nombre completo. Si no está en el catálogo de operadores, trae la clave.</td></tr>
@@ -440,7 +446,7 @@ url.searchParams.set("<span class="s">centro_operativo</span>", "<span class="s"
       <h3>Unidades que no aparecen</h3>
       <p>La respuesta incluye solo unidades con viaje en curso. No aparecen:</p>
       <ul>
-        <li>Unidades dentro de una base, patio o instalación de cliente, o detenidas a menos de 400 m de una de ellas.</li>
+        <li>Unidades detenidas fuera de una base, patio o instalación de cliente, pero a menos de 400 m de ella. Las que están dentro sí aparecen, con el nombre en <code>geocerca</code>.</li>
         <li>Unidades cuya posición GPS no se ha actualizado en más de 60 minutos.</li>
       </ul>
       <p>Si una unidad que esperas no aparece, lo más probable es que esté en uno de estos casos.</p>
@@ -459,7 +465,7 @@ url.searchParams.set("<span class="s">centro_operativo</span>", "<span class="s"
             <tr><td class="num">422</td><td>Parámetro con formato inválido, o más de 10 centros en una consulta.</td><td>Corrige la petición, o usa <code>TODOS</code>.</td></tr>
             <tr><td class="num">429</td><td>Tu IP quedó bloqueada temporalmente por varios intentos con una key inválida.</td><td>Espera el tiempo que indica el encabezado <code>Retry-After</code> (en segundos) y corrige la key.</td></tr>
             <tr><td class="num">502</td><td>Las plataformas de telemetría no respondieron.</td><td>Reintenta en 1 a 3 minutos.</td></tr>
-            <tr><td class="num">503</td><td>El servicio no está disponible temporalmente.</td><td>Reintenta en unos minutos; si continúa, avísanos.</td></tr>
+            <tr><td class="num">503</td><td>El servicio no está disponible temporalmente o está atendiendo demasiadas consultas a la vez.</td><td>Reintenta en unos segundos o minutos; si continúa, avísanos.</td></tr>
           </tbody>
         </table>
       </div>
@@ -486,14 +492,15 @@ url.searchParams.set("<span class="s">centro_operativo</span>", "<span class="s"
         <li><strong>Consulta desde tu servidor</strong>, nunca desde un navegador o app móvil: la key quedaría expuesta a cualquier usuario.</li>
         <li><strong>Guarda la key fuera del código</strong>, en una variable de entorno o un gestor de secretos.</li>
         <li><strong>Reintenta solo errores temporales</strong> (<code>502</code>, <code>503</code>), con una espera creciente entre intentos (por ejemplo 1, 2 y 4 minutos). No reintentes <code>401</code>, <code>404</code> ni <code>422</code>.</li>
-        <li><strong>Usa <code>fecha</code> y <code>hora</code></strong> para mostrar a tus usuarios qué tan reciente es la información.</li>
+        <li><strong>Usa <code>fecha</code> y <code>hora</code></strong> para mostrar a tus usuarios qué tan reciente es el estatus, y <code>fecha_gps</code> para la posición.</li>
+        <li><strong>No consultes más de una vez cada 30 segundos</strong>: la posición se actualiza cada 30 s y el estatus cada 3 min, así que consultas más frecuentes no traen datos nuevos.</li>
         <li><strong>Identifica unidades por <code>unidad</code> como texto</strong>; no asumas que siempre será numérico.</li>
         <li><strong>Tolera campos nuevos</strong>: en versiones futuras podríamos agregar campos a la respuesta sin cambiar los existentes.</li>
       </ul>
     </section>
 
     <footer>
-      <p>API Estatus de Unidades · TDR · Versión 1 · Octubre 2026. Para solicitar una API key nueva, reportar un problema o pedir otro centro operativo, contacta a Manuel Rodríguez, del equipo de TI.</p>
+      <p>API Estatus de Unidades · TDR · Versión 1 · Diciembre 2026. Para solicitar una API key nueva, reportar un problema o pedir otro centro operativo, contacta a Manuel Rodríguez, del equipo de TI.</p>
     </footer>
   </main>
 </div>
