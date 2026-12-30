@@ -20,6 +20,7 @@ import threading
 import time
 from typing import Any
 
+from dateutil import parser as dp
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 import pytz
 
@@ -29,7 +30,11 @@ from asistencias import webhook as webhook_asistencias
 import catalogo_unidades
 import EnvioMain as envio
 
-CACHE_SEGUNDOS_DEFAULT = 300
+# Vigencia > refresco (180 s) + duracion del ciclo (~2.5 min): el cache no vence antes de
+# que llegue el siguiente calculo.
+CACHE_SEGUNDOS_DEFAULT = 420
+CACHE_MAXIMO_SEGUNDOS_DEFAULT = 900
+GPS_SEGUNDOS_DEFAULT = 30
 REFRESCO_SEGUNDOS_DEFAULT = 180
 HILOS_REFRESCO_DEFAULT = 4
 CLAVES_RESUMEN = {"DETENIDO": "detenido", "RUTA": "ruta"}
@@ -170,9 +175,10 @@ def buscar_reporte(config: dict[str, Any], centro_operativo: str) -> dict[str, A
 def reporte_generico(centro: str) -> dict[str, Any]:
     """Reglas para centros sin configuracion propia: solo Samsara y su historial.
 
-    Igual que EC-05, excluye las geocercas que en Samsara tienen la etiqueta del centro
-    (si no tiene ninguna, no excluye nada por ese lado), ademas de las geocercas especiales
-    de filtros_base (bases TDR, CEDIS); y omite las unidades detenidas a 400 m de ellas.
+    Igual que EC-05, toma las geocercas que en Samsara tienen la etiqueta del centro
+    (si no tiene ninguna, nada por ese lado), ademas de las geocercas especiales de
+    filtros_base (bases TDR, CEDIS); la API entrega las unidades dentro de ellas con el
+    nombre de la geocerca y omite las detenidas afuera a 400 m o menos.
     """
     return {
         "nombre": f"Reporte {centro}",
@@ -322,14 +328,33 @@ def bloqueo_json(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def placas_por_unidad() -> dict[str, str]:
+    """Numero de tractor (mayusculas) -> placas (trc_licnum de tractorprofile en TMW).
+
+    El nombre de la unidad en Samsara es el trc_number de TMW. Sale del mismo catalogo en
+    cache que /telemetria/consultarUnidades; sin TMW, el estatus sale igual con placas null.
+    """
+    try:
+        unidades = catalogo_unidades.unidades_con_cache()
+    except Exception:
+        logging.exception("No se pudo leer el catalogo de unidades de TMW para las placas")
+        return {}
+    return {u["unidad"].upper(): u["placas"] for u in unidades if u.get("placas")}
+
+
 def unidad_a_json(
-    row: dict[str, Any], operadores: dict[str, dict[str, Any]] | None = None
+    row: dict[str, Any],
+    operadores: dict[str, dict[str, Any]] | None = None,
+    placas: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     estatus = estatus_api(row.get("Estatus"))
     tiempo = _minutos(row.get("Minutos Detenido")) if estatus == "DETENIDO" else None
     latitud, longitud = _a_float(row.get("Latitud")), _a_float(row.get("Longitud"))
+    unidad = str(row.get("Unidad") or "")
     return {
-        "unidad": str(row.get("Unidad") or ""),
+        "unidad": unidad,
+        # Placas de TMW; null si la unidad no esta en tractorprofile o no tiene placas.
+        "placas": (placas or {}).get(unidad.strip().upper()),
         "estatus": estatus,
         "tiempo_minutos": tiempo,
         "coordenadas": (
@@ -337,6 +362,8 @@ def unidad_a_json(
             if latitud is not None and longitud is not None else None
         ),
         "ubicacion": str(row.get("Ubicación") or ""),
+        # Nombre de la geocerca de Samsara donde esta la unidad; null si no esta en ninguna.
+        "geocerca": str(row.get("Geocerca") or "").strip() or None,
         "fecha_gps": fecha_gps(row),
         "operador": operador_json(row, operadores),
         "bloqueo": bloqueo_json(row),
@@ -348,8 +375,9 @@ def construir_respuesta_estatus(
     results: list[dict[str, Any]],
     now_mx: datetime,
     operadores: dict[str, dict[str, Any]] | None = None,
+    placas: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    unidades = [unidad_a_json(row, operadores) for row in results]
+    unidades = [unidad_a_json(row, operadores, placas) for row in results]
     resumen = {clave: 0 for clave in CLAVES_RESUMEN.values()}
     for unidad in unidades:
         clave = CLAVES_RESUMEN.get(unidad["estatus"])
@@ -376,10 +404,18 @@ def calcular_estatus(centro_operativo: str) -> dict[str, Any]:
     contexto = envio.preparar_contexto_samsara(config)
     # El operador sale de la asignacion de Samsara mas reciente (24 h); Google Sheets solo
     # aporta columnas del Excel y no se consulta para la API.
-    reporte = {**reporte, "enriquecer_operadores_samsara": True, "operadores_ventana_horas": 24}
+    # Las unidades en geocerca (patios, bases TDR, CEDIS) se entregan con el nombre de la
+    # geocerca en vez de omitirse; el Excel y el chat del reporte las siguen omitiendo.
+    reporte = {
+        **reporte,
+        "enriquecer_operadores_samsara": True,
+        "operadores_ventana_horas": 24,
+        "filtros": {**(reporte.get("filtros") or {}), "conservar_unidades_en_geocerca": True},
+    }
     results, _, _ = envio.generar_resultados_reporte(
         contexto, reporte, now_mx, enriquecer_google_sheets=False
     )
+    guardar_geocercas_samsara(contexto.get("direcciones_samsara"))
     try:
         operadores = catalogo_unidades.operadores_con_cache()
     except Exception:
@@ -387,7 +423,7 @@ def calcular_estatus(centro_operativo: str) -> dict[str, Any]:
         logging.exception("No se pudo leer el catalogo de operadores de TMW")
         operadores = {}
     completar_bloqueo(results, now_mx)
-    return construir_respuesta_estatus(nombre, results, now_mx, operadores)
+    return construir_respuesta_estatus(nombre, results, now_mx, operadores, placas_por_unidad())
 
 
 def _candado(clave: str) -> threading.Lock:
@@ -395,8 +431,16 @@ def _candado(clave: str) -> threading.Lock:
         return _candados.setdefault(clave, threading.Lock())
 
 
+def _ttl_cache() -> tuple[int, int]:
+    """(vigencia, maximo): vigente se entrega tal cual; vencido pero menor al maximo se
+    entrega al momento mientras se recalcula aparte; mas viejo, se espera el calculo."""
+    ttl = int(os.getenv("TELEMETRIA_CACHE_SEGUNDOS", CACHE_SEGUNDOS_DEFAULT))
+    maximo = int(os.getenv("TELEMETRIA_CACHE_MAXIMO_SEGUNDOS", CACHE_MAXIMO_SEGUNDOS_DEFAULT))
+    return ttl, max(ttl, maximo)
+
+
 def recalcular(centro_operativo: str) -> dict[str, Any]:
-    """Calcula y guarda en cache; lo usan el refresco en segundo plano y las peticiones."""
+    """Calcula y guarda en cache; lo usa el refresco en segundo plano."""
     clave = envio.normalizar_texto(centro_operativo)
     with _candado(clave):
         respuesta = calcular_estatus(centro_operativo)
@@ -404,16 +448,42 @@ def recalcular(centro_operativo: str) -> dict[str, Any]:
         return respuesta
 
 
-def obtener_estatus_con_cache(centro_operativo: str) -> dict[str, Any]:
-    """Reutiliza el ultimo calculo para no saturar Samsara ni Logitrack.
+def _recalcular_si_vencido(centro_operativo: str) -> None:
+    clave = envio.normalizar_texto(centro_operativo)
+    try:
+        with _candado(clave):
+            guardado = _cache.get(clave)
+            if guardado and time.monotonic() - guardado[0] < _ttl_cache()[0]:
+                return  # otro hilo ya lo actualizo
+            _cache[clave] = (time.monotonic(), calcular_estatus(centro_operativo))
+    except Exception:
+        logging.exception("Fallo el recalculo bajo demanda de %s", centro_operativo)
 
-    Con el refresco en segundo plano activo, el cache siempre esta vigente y la
-    respuesta es inmediata. Si el refresco falla y el cache envejece mas de
-    TELEMETRIA_CACHE_SEGUNDOS, se recalcula en la peticion para no servir datos viejos.
+
+def obtener_estatus_con_cache(centro_operativo: str) -> dict[str, Any]:
+    """Ultimo calculo del centro, sin esperar al que este en curso.
+
+    El calculo completo tarda de 10 s a 2 min por centro. Antes la peticion esperaba
+    el candado aunque hubiera cache (2026-12-29: una consulta de EC-05 tardo 110 s
+    durante el refresco). Ahora:
+    - cache vigente (TELEMETRIA_CACHE_SEGUNDOS): se entrega al momento;
+    - vencido pero menor a TELEMETRIA_CACHE_MAXIMO_SEGUNDOS: se entrega al momento y se
+      recalcula en otro hilo (si el refresco en segundo plano no lo esta haciendo ya);
+    - sin cache o mas viejo: la peticion espera el calculo (arranque o refresco caido).
     """
     clave = envio.normalizar_texto(centro_operativo)
-    ttl = int(os.getenv("TELEMETRIA_CACHE_SEGUNDOS", CACHE_SEGUNDOS_DEFAULT))
-    # Un solo calculo a la vez por centro; las demas peticiones esperan y usan el cache.
+    ttl, maximo = _ttl_cache()
+    guardado = _cache.get(clave)
+    edad = time.monotonic() - guardado[0] if guardado else None
+    if guardado and edad < ttl:
+        return guardado[1]
+    if guardado and edad < maximo:
+        if not _candado(clave).locked():
+            threading.Thread(
+                target=_recalcular_si_vencido, args=(centro_operativo,),
+                name=f"recalculo-{clave}", daemon=True,
+            ).start()
+        return guardado[1]
     with _candado(clave):
         guardado = _cache.get(clave)
         if guardado and time.monotonic() - guardado[0] < ttl:
@@ -421,6 +491,117 @@ def obtener_estatus_con_cache(centro_operativo: str) -> dict[str, Any]:
         respuesta = calcular_estatus(centro_operativo)
         _cache[clave] = (time.monotonic(), respuesta)
         return respuesta
+
+
+# --- Ubicacion en vivo -----------------------------------------------------------------
+# El calculo completo (estatus, tiempo detenido, Logitrack) se refresca cada 3 min y tarda
+# ~2.5 min; la posicion sola de toda la flota sale de Samsara en ~2 s. Un hilo la lee cada
+# TELEMETRIA_GPS_SEGUNDOS y cada respuesta le sobrepone coordenadas, ubicacion, geocerca
+# y fecha_gps cuando la lectura en vivo es mas reciente que la del calculo.
+_gps_vivo: dict[str, Any] = {"momento": None, "por_unidad": {}}
+# Geocercas de Samsara (/addresses) con su geometria; se renuevan en cada calculo de centro.
+_geocercas_samsara: dict[str, Any] = {"lista": []}
+
+
+def _caja_geocerca(geofence: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    """(lat_min, lat_max, lon_min, lon_max) para descartar rapido antes del poligono."""
+    circulo = geofence.get("circle")
+    if circulo:
+        lat, lon = _a_float(circulo.get("latitude")), _a_float(circulo.get("longitude"))
+        radio = _a_float(circulo.get("radiusMeters")) or 0.0
+        if lat is None or lon is None:
+            return None
+        grados = radio / 100_000 + 0.001  # holgado: 1 grado >= ~100 km en Mexico
+        return lat - grados, lat + grados, lon - grados, lon + grados
+    vertices = (geofence.get("polygon") or {}).get("vertices") or []
+    lats = [_a_float(v.get("latitude")) for v in vertices]
+    lons = [_a_float(v.get("longitude")) for v in vertices]
+    if not vertices or None in lats or None in lons:
+        return None
+    return min(lats), max(lats), min(lons), max(lons)
+
+
+def guardar_geocercas_samsara(direcciones: list[dict[str, Any]] | None) -> None:
+    if not direcciones:
+        return
+    lista = []
+    for d in direcciones:
+        geofence = d.get("geofence") or {}
+        caja = _caja_geocerca(geofence)
+        if caja:
+            lista.append((str(d.get("name") or "").strip(), geofence, caja))
+    _geocercas_samsara["lista"] = lista
+
+
+def geocerca_por_coordenadas(lat: float, lon: float) -> str | None:
+    for nombre, geofence, (lat_min, lat_max, lon_min, lon_max) in _geocercas_samsara["lista"]:
+        if lat_min <= lat <= lat_max and lon_min <= lon <= lon_max and nombre:
+            if envio.punto_en_geocerca(lat, lon, geofence):
+                return nombre
+    return None
+
+
+def leer_gps_vivo(vehiculos: list[dict[str, Any]], zona: Any) -> dict[str, dict[str, Any]]:
+    """Nombre de unidad (mayusculas) -> ultima lectura GPS de Samsara lista para la respuesta.
+
+    Nombres repetidos en Samsara (p. ej. dos "TT01") se omiten: no se sabe cual es.
+    """
+    nombres = [str(v.get("name") or "").strip().upper() for v in vehiculos]
+    repetidos = {n for n in nombres if nombres.count(n) > 1}
+    por_unidad = {}
+    for nombre, vehiculo in zip(nombres, vehiculos):
+        gps = vehiculo.get("gps") or {}
+        lat, lon = _a_float(gps.get("latitude")), _a_float(gps.get("longitude"))
+        if not nombre or nombre in repetidos or not gps.get("time") or lat is None or lon is None:
+            continue
+        geocerca = str((gps.get("address") or {}).get("name") or "").strip()
+        por_unidad[nombre] = {
+            "fecha": dp.parse(gps["time"]).astimezone(zona).strftime("%Y-%m-%d %H:%M:%S"),
+            "coordenadas": {"latitud": lat, "longitud": lon},
+            "ubicacion": str((gps.get("reverseGeo") or {}).get("formattedLocation") or ""),
+            # Samsara no siempre llena address aunque este dentro (caso 2148): poligono.
+            "geocerca": geocerca or geocerca_por_coordenadas(lat, lon),
+        }
+    return por_unidad
+
+
+def refrescar_gps_periodicamente(intervalo: int, detener: threading.Event) -> None:
+    sesion = zona = None
+    while not detener.is_set():
+        try:
+            if sesion is None:
+                config = envio.cargar_configuracion(envio.DEFAULT_CONFIG_PATH)
+                zona = pytz.timezone(config.get("zona_horaria", envio.DEFAULT_TIMEZONE))
+                sesion = envio.preparar_contexto_samsara(config)["sesion"]
+            vehiculos = envio.obtener_paginas(sesion, "/fleet/vehicles/stats", {"types": "gps"})
+            _gps_vivo.update(momento=time.monotonic(), por_unidad=leer_gps_vivo(vehiculos, zona))
+        except Exception:
+            logging.exception("No se pudo leer la ubicacion en vivo de Samsara")
+        detener.wait(intervalo)
+
+
+def aplicar_gps_vivo(respuesta: dict[str, Any]) -> dict[str, Any]:
+    """Copia de la respuesta con la ubicacion en vivo; el cache no se modifica.
+
+    Solo reemplaza cuando la lectura en vivo es mas nueva: una unidad cubierta con Logitrack
+    (GPS de Samsara viejo) conserva la posicion de Logitrack.
+    """
+    vivo = _gps_vivo["por_unidad"]
+    if not vivo or not isinstance(respuesta, dict) or "unidades" not in respuesta:
+        return respuesta
+    unidades = []
+    for unidad in respuesta["unidades"]:
+        lectura = vivo.get(str(unidad.get("unidad") or "").strip().upper())
+        if lectura and (not unidad.get("fecha_gps") or lectura["fecha"] > unidad["fecha_gps"]):
+            unidad = {
+                **unidad,
+                "coordenadas": lectura["coordenadas"],
+                "ubicacion": lectura["ubicacion"],
+                "geocerca": lectura["geocerca"],
+                "fecha_gps": lectura["fecha"],
+            }
+        unidades.append(unidad)
+    return {**respuesta, "unidades": unidades}
 
 
 def expandir_centros(centros: list[str]) -> list[str]:
@@ -495,6 +676,14 @@ async def ciclo_de_vida(_app: FastAPI):
             name="refresco-telemetria",
             daemon=True,
         ).start()
+    intervalo_gps = int(os.getenv("TELEMETRIA_GPS_SEGUNDOS", GPS_SEGUNDOS_DEFAULT))
+    if intervalo_gps > 0:
+        threading.Thread(
+            target=refrescar_gps_periodicamente,
+            args=(intervalo_gps, detener),
+            name="gps-en-vivo",
+            daemon=True,
+        ).start()
     minutos_conciliacion = config_asistencias.conciliacion_minutos()
     if (
         minutos_conciliacion > 0
@@ -522,7 +711,14 @@ def salud() -> dict[str, Any]:
         clave: round(time.monotonic() - guardado[0])
         for clave, guardado in _cache.items()
     }
-    return {"estado": "ok", "segundos_desde_ultimo_calculo": edades}
+    momento_gps = _gps_vivo["momento"]
+    return {
+        "estado": "ok",
+        "segundos_desde_ultimo_calculo": edades,
+        "segundos_desde_ultimo_gps": (
+            round(time.monotonic() - momento_gps) if momento_gps is not None else None
+        ),
+    }
 
 
 @app.get("/telemetria/consultarEstatus")
@@ -541,7 +737,7 @@ def consultar_estatus(
     try:
         config = envio.cargar_configuracion(envio.DEFAULT_CONFIG_PATH)
         centros = separar_centros(centro_operativo, config)
-        respuestas = [obtener_estatus_con_cache(centro) for centro in centros]
+        respuestas = [aplicar_gps_vivo(obtener_estatus_con_cache(centro)) for centro in centros]
         # Un centro: el objeto tal cual (compatibilidad); varios o TODOS: una lista.
         es_lista = len(centros) > 1 or centro_operativo.strip().upper() == "TODOS"
         return respuestas if es_lista else respuestas[0]

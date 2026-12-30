@@ -98,6 +98,11 @@ Las unidades con GPS Samsara viejo solo se cubren con Logitrack si sus coordenad
 dentro de una geocerca excluida (se descarga su geometría desde `/addresses`). Si la geometría no se
 puede descargar, no se cubre ninguna. Se desactiva con `usar_logitrack_si_samsara_viejo: false`.
 
+**En la API de telemetría** (`api_telemetria.py`) las unidades dentro de una geocerca excluida o
+especial no se omiten: se entregan con el nombre de la geocerca en el campo `geocerca`
+(`conservar_unidades_en_geocerca`, lo activa solo la API). La regla de cercanía se sigue
+aplicando a las detenidas afuera. El Excel y el chat no cambian. Ver `docs/api-telemetria.md`.
+
 **Geocercas por coordenadas.** Samsara no siempre llena `gps.address` aunque la unidad esté dentro
 de la geocerca (caso 2148 en TDR MEX1, 2026-10-01). Por eso, además del ID que reporta Samsara, se
 valida la coordenada contra el polígono de las geocercas excluidas por etiqueta y de

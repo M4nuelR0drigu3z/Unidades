@@ -1,12 +1,15 @@
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
 import os
 from pathlib import Path
+import threading
 import unittest
 from unittest import mock
 
 from openpyxl import load_workbook
 import pytz
+import requests
 
 import EnvioMain as envio
 
@@ -243,6 +246,40 @@ class EnvioMainTests(unittest.TestCase):
         self.assertEqual([x["Unidad"] for x in conservadas], ["2009", "9"])
         self.assertEqual(omitidas[0]["Motivo"], "GEOCERCA ESPECIAL")
         self.assertIn("TDR MEX1", omitidas[0]["Detalle"])
+
+    def test_conservar_en_geocerca_anota_nombre_y_no_omite(self):
+        mex1 = {"257477773": {"nombre": "TDR MEX1", "motivo": "GEOCERCA ESPECIAL", "geofence": {
+            "circle": {"latitude": 19.6256, "longitude": -99.1648, "radiusMeters": 80}}}}
+        datos = [
+            {"Unidad": "2148", "Estatus": "DETENIDO CONFIRMADO", "Latitud": 19.625611,
+             "Longitud": -99.164793, "Geocerca": ""},
+            {"Unidad": "2150", "Estatus": "RUTA", "Latitud": 19.625611,
+             "Longitud": -99.164793, "Geocerca": "Andén 3"},
+            {"Unidad": "2009", "Estatus": "RUTA", "Latitud": 20.0, "Longitud": -98.9, "Geocerca": ""},
+        ]
+        conservadas, omitidas = envio.excluir_por_coordenadas_en_geocerca(datos, mex1, conservar=True)
+        self.assertEqual(omitidas, [])
+        self.assertEqual([x["Geocerca"] for x in conservadas], ["TDR MEX1", "Andén 3", ""])
+        # Ya dentro de la geocerca: la regla de cercania no la omite; afuera a 200 m si.
+        afuera = {"Unidad": "2258", "Estatus": "DETENIDO CONFIRMADO", "Latitud": 19.6274,
+                  "Longitud": -99.1648, "Geocerca": ""}
+        conservadas, omitidas = envio.omitir_detenidas_cerca_de_geocerca(
+            conservadas + [afuera], mex1, 400, conservar_en_geocerca=True
+        )
+        self.assertEqual([x["Unidad"] for x in conservadas], ["2148", "2150", "2009"])
+        self.assertEqual([x["Unidad"] for x in omitidas], ["2258"])
+
+    def test_conservar_en_geocerca_rescata_con_logitrack_y_anota_geocerca(self):
+        patio = {"1": {"nombre": "Patio Tultitlan", "geofence": {"polygon": {"vertices": [
+            {"latitude": 25.69, "longitude": -100.35}, {"latitude": 25.71, "longitude": -100.35},
+            {"latitude": 25.71, "longitude": -100.33}, {"latitude": 25.69, "longitude": -100.33},
+        ]}}}}
+        omitidas = [{"Unidad": "2234", "Motivo": "GPS VIEJO", "Detalle": "Antiguedad: 300 minutos"}]
+        rescatadas, restantes = envio.rescatar_con_logitrack(
+            omitidas, [lectura_logitrack("2234", kmh=0)], AHORA, {}, patio, True
+        )
+        self.assertEqual(restantes, [])
+        self.assertEqual(rescatadas[0]["Geocerca"], "Patio Tultitlan")
 
     def test_sin_geometrias_validadas_no_rescata(self):
         omitidas = [{"Unidad": "2234", "Motivo": "GPS VIEJO"}]
@@ -538,6 +575,12 @@ class EnvioMainTests(unittest.TestCase):
         incluidos, omitidos = envio.procesar_vehiculos(vehicles, now, {"gps_max_minutos": 60}, {})
         self.assertEqual(omitidos, [])
         self.assertEqual(incluidos[0]["Estatus"], "DETENIDO")
+        # La API conserva las unidades en geocerca excluida o especial con su nombre.
+        filtros = {"gps_max_minutos": 60, "conservar_unidades_en_geocerca": True,
+                   "geocercas_especiales_ids": ["99"]}
+        incluidos, omitidos = envio.procesar_vehiculos(vehicles, now, filtros, {"99": "Patio EC-05"})
+        self.assertEqual(omitidos, [])
+        self.assertEqual(incluidos[0]["Geocerca"], "Patio EC-05")
 
     def test_incluir_todas_conserva_gps_viejo_y_speed_cero_sin_ecu(self):
         tz = pytz.timezone("America/Mexico_City")
@@ -729,6 +772,98 @@ class EnvioMainTests(unittest.TestCase):
         }
         seleccionados = envio.seleccionar_reportes(config, None)
         self.assertEqual([x["nombre"] for x in seleccionados], ["Reporte EC-05"])
+
+
+class ReintentosSamsaraTests(unittest.TestCase):
+    """La sesion de Samsara reintenta los 429 en vez de dejar el centro sin operador."""
+
+    def setUp(self):
+        # Sin esperas reales; se registra cuanto habria esperado cada reintento.
+        parche = mock.patch("urllib3.util.retry.time.sleep")
+        self.esperas = parche.start()
+        self.addCleanup(parche.stop)
+
+    def _servidor(self, codigos, retry_after="3"):
+        pendientes, recibidas = list(codigos), []
+
+        class Manejador(BaseHTTPRequestHandler):
+            def do_GET(self):
+                recibidas.append(self.path)
+                codigo = pendientes.pop(0) if pendientes else 200
+                cuerpo = b'{"data": [{"id": "1"}], "pagination": {"hasNextPage": false}}'
+                self.send_response(codigo)
+                if codigo == 429 and retry_after:
+                    self.send_header("Retry-After", retry_after)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(cuerpo)))
+                self.end_headers()
+                self.wfile.write(cuerpo)
+
+            def log_message(self, *args):
+                pass
+
+        servidor = HTTPServer(("127.0.0.1", 0), Manejador)
+        threading.Thread(target=servidor.serve_forever, daemon=True).start()
+        self.addCleanup(servidor.server_close)
+        self.addCleanup(servidor.shutdown)
+        return f"http://127.0.0.1:{servidor.server_port}", recibidas
+
+    def _sesion(self):
+        sesion = envio.crear_sesion_samsara("token")
+        # Samsara es https; el servidor de prueba es http con el mismo adaptador.
+        sesion.mount("http://", sesion.get_adapter("https://api.samsara.com"))
+        self.addCleanup(sesion.close)
+        return sesion
+
+    def test_reintenta_429_y_entrega_los_datos(self):
+        url, recibidas = self._servidor([429, 429])
+        datos = envio.obtener_paginas(self._sesion(), f"{url}/fleet/driver-vehicle-assignments")
+        self.assertEqual(datos, [{"id": "1"}])
+        self.assertEqual(len(recibidas), 3)
+        # Respeta el Retry-After que manda Samsara.
+        self.assertEqual([c.args[0] for c in self.esperas.call_args_list], [3, 3])
+
+    def test_retry_after_con_decimales_como_lo_manda_samsara(self):
+        # Caso real 2026-12-29: Samsara mando "Retry-After: 0.018159866".
+        url, recibidas = self._servidor([429], retry_after="0.018159866")
+        datos = envio.obtener_paginas(self._sesion(), f"{url}/fleet/driver-vehicle-assignments")
+        self.assertEqual(datos, [{"id": "1"}])
+        self.assertEqual(len(recibidas), 2)
+        self.assertAlmostEqual(self.esperas.call_args.args[0], 0.018159866)
+
+    def test_retry_after_de_milisegundos_no_acorta_el_backoff(self):
+        # Caso real 2026-12-29 11:03: Samsara pedia ~0.02 s y los 5 reintentos se agotaban
+        # en medio segundo con el limite aun activo.
+        url, recibidas = self._servidor([429, 429, 429], retry_after="0.02")
+        envio.obtener_paginas(self._sesion(), f"{url}/fleet/driver-vehicle-assignments")
+        self.assertEqual(len(recibidas), 4)
+        esperas = [c.args[0] for c in self.esperas.call_args_list]
+        self.assertAlmostEqual(esperas[0], 0.02)
+        self.assertTrue(2 <= esperas[1] <= 3 and 4 <= esperas[2] <= 5, esperas)
+
+    def test_retry_after_se_limita_y_acepta_fecha(self):
+        reintento = envio.reintentos_samsara()
+        self.assertEqual(reintento.parse_retry_after("3600"), 60.0)
+        self.assertEqual(reintento.parse_retry_after("-2.5"), 0.0)
+        self.assertEqual(reintento.parse_retry_after("nan"), 0.0)
+        self.assertEqual(reintento.parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), 0)
+        # Cada reintento conserva la clase que entiende decimales.
+        self.assertIsInstance(reintento.increment(method="GET", url="/x"), envio.RetrySamsara)
+
+    def test_sin_retry_after_espera_cada_vez_mas(self):
+        url, recibidas = self._servidor([429, 429, 429], retry_after=None)
+        envio.obtener_paginas(self._sesion(), f"{url}/fleet/driver-vehicle-assignments")
+        self.assertEqual(len(recibidas), 4)
+        esperas = [c.args[0] for c in self.esperas.call_args_list]
+        self.assertEqual(len(esperas), 2)  # el primer reintento es inmediato
+        self.assertTrue(2 <= esperas[0] <= 3 and 4 <= esperas[1] <= 5, esperas)
+
+    def test_429_persistente_sigue_levantando_error(self):
+        url, recibidas = self._servidor([429] * 10)
+        with self.assertRaises(requests.HTTPError) as error:
+            envio.obtener_paginas(self._sesion(), f"{url}/fleet/vehicles/stats")
+        self.assertEqual(error.exception.response.status_code, 429)
+        self.assertEqual(len(recibidas), 6)  # 1 intento + 5 reintentos
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import smtplib
 import sys
+import time
 import unicodedata
 from typing import Any, Iterable
 from urllib.parse import quote
@@ -30,6 +31,8 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 import pytz
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from detenciones import enriquecer_minutos_detenido, haversine_meters
 from LogitrackEstatus import (
@@ -474,12 +477,14 @@ def obtener_geometrias_geocercas(
 
 
 def excluir_por_coordenadas_en_geocerca(
-    results: list[dict[str, Any]], geocercas: dict[str, dict[str, Any]]
+    results: list[dict[str, Any]], geocercas: dict[str, dict[str, Any]],
+    conservar: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Excluye unidades cuyas coordenadas caen dentro de una geocerca excluida o especial.
 
     Samsara no siempre llena gps.address aunque la unidad este dentro de la
-    geocerca, por eso se valida tambien contra el poligono.
+    geocerca, por eso se valida tambien contra el poligono. Con `conservar` (API)
+    la unidad se queda y solo se anota la geocerca si Samsara no reporto ninguna.
     """
     conservadas, omitidas = [], []
     for row in results:
@@ -488,7 +493,9 @@ def excluir_por_coordenadas_en_geocerca(
              if punto_en_geocerca(row.get("Latitud"), row.get("Longitud"), g.get("geofence") or {})),
             None,
         )
-        if geocerca is None:
+        if geocerca is None or conservar:
+            if geocerca is not None and not str(row.get("Geocerca") or "").strip():
+                row["Geocerca"] = geocerca["nombre"]
             conservadas.append(row)
             continue
         omitidas.append({
@@ -516,14 +523,19 @@ def omitir_detenidas_cerca_de_geocerca(
     geocercas: dict[str, dict[str, Any]],
     distancia_max: float,
     estados: Iterable[str] | None = None,
+    conservar_en_geocerca: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Omite unidades detenidas junto a un patio: esperan afuera y no llevan viaje."""
+    """Omite unidades detenidas junto a un patio: esperan afuera y no llevan viaje.
+
+    Con `conservar_en_geocerca` (API) las que ya estan dentro de una geocerca no se omiten.
+    """
     estados_omitir = {normalizar_texto(x) for x in (estados or ESTADOS_DETENIDOS_DEFAULT)}
     conservadas, omitidas = [], []
     for row in results:
         estatus = str(row.get("Estatus") or "")
         cercana = None
-        if normalizar_texto(estatus) in estados_omitir:
+        dentro = conservar_en_geocerca and str(row.get("Geocerca") or "").strip()
+        if not dentro and normalizar_texto(estatus) in estados_omitir:
             cercana = geocerca_mas_cercana(row.get("Latitud"), row.get("Longitud"), geocercas)
         if cercana is None or cercana[1] > distancia_max:
             conservadas.append(row)
@@ -550,12 +562,14 @@ def rescatar_con_logitrack(
     now_mx: datetime,
     settings: dict[str, Any],
     geocercas: dict[str, dict[str, Any]] | None = None,
+    conservar_en_geocerca: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Usa Logitrack vigente para unidades omitidas porque su GPS Samsara no esta vigente.
 
     `geocercas` son las geocercas excluidas con su geometria; una unidad que
-    Logitrack ubica dentro de alguna sigue omitida. None significa que no se
-    pudo validar y, por seguridad, no se rescata ninguna unidad.
+    Logitrack ubica dentro de alguna sigue omitida (con `conservar_en_geocerca`
+    se rescata y se anota la geocerca). None significa que no se pudo validar y,
+    por seguridad, no se rescata ninguna unidad.
     """
     if not settings.get("usar_logitrack_si_samsara_viejo", True) or geocercas is None:
         return [], excluidas
@@ -576,7 +590,7 @@ def rescatar_con_logitrack(
             (g["nombre"] for g in geocercas.values() if punto_en_geocerca(lat, lon, g["geofence"])),
             None,
         )
-        if geocerca is not None:
+        if geocerca is not None and not conservar_en_geocerca:
             restantes.append({
                 **omitida,
                 "Detalle": f"{omitida.get('Detalle') or ''}; Logitrack la ubica en geocerca {geocerca}".lstrip("; "),
@@ -593,7 +607,7 @@ def rescatar_con_logitrack(
             "Latitud": lat,
             "Longitud": lon,
             "Coordenadas": f"{lat},{lon}" if lat not in (None, "") and lon not in (None, "") else "",
-            "Geocerca": omitida.get("Geocerca", ""),
+            "Geocerca": geocerca or omitida.get("Geocerca", ""),
             "Estatus Samsara Actual": omitida.get("Motivo"),
             "Doble Comprobación Actual": "NO",
             "Fuente Confirmación": "LOGITRACK",
@@ -728,9 +742,61 @@ def cargar_configuracion(ruta: Path) -> dict[str, Any]:
     return config
 
 
+class RetrySamsara(Retry):
+    """Retry que acepta Retry-After con decimales y nunca espera menos que el backoff.
+
+    Samsara manda segundos fraccionarios (p. ej. "0.018159866") y urllib3 solo acepta
+    enteros o fechas: sin esto el reintento fallaba con InvalidHeader. Ademas esos
+    milisegundos no alcanzan cuando varios centros paginan a la vez (2026-12-29: los 5
+    reintentos se agotaban en medio segundo), asi que se espera lo mayor entre
+    Retry-After y el backoff exponencial.
+    """
+
+    ESPERA_MAXIMA_SEGUNDOS = 60.0
+
+    def sleep_for_retry(self, response) -> bool:
+        retry_after = self.get_retry_after(response)
+        if retry_after is None:
+            return False
+        espera = max(retry_after, self.get_backoff_time())
+        if espera > 0:
+            time.sleep(espera)
+        return True
+
+    def parse_retry_after(self, retry_after: str) -> float:
+        try:
+            segundos = float(retry_after)
+        except (TypeError, ValueError):
+            return super().parse_retry_after(retry_after)
+        if segundos != segundos:  # NaN
+            return 0.0
+        return min(max(segundos, 0.0), self.ESPERA_MAXIMA_SEGUNDOS)
+
+
+def reintentos_samsara() -> Retry:
+    """Reintenta los GET que Samsara rechaza por limite de peticiones (429).
+
+    La API refresca varios centros a la vez y Samsara limita por segundo; sin reintento
+    la consulta de operadores fallaba y el centro salia sin operador. Espera lo mayor
+    entre Retry-After (maximo 60 s) y el backoff: inmediato, 2, 4, 8 y 16 s, con variacion
+    aleatoria para que los hilos no reintenten juntos. Agotados los intentos,
+    raise_for_status levanta el 429.
+    """
+    return RetrySamsara(
+        total=5,
+        status_forcelist=(429,),
+        allowed_methods=frozenset({"GET"}),
+        backoff_factor=1,
+        backoff_jitter=1.0,
+        respect_retry_after_header=True,
+        raise_on_status=False,
+    )
+
+
 def crear_sesion_samsara(token: str) -> requests.Session:
     sesion = requests.Session()
     sesion.headers.update({"Accept": "application/json", "Authorization": f"Bearer {token}"})
+    sesion.mount("https://", HTTPAdapter(max_retries=reintentos_samsara()))
     return sesion
 
 
@@ -1126,6 +1192,8 @@ def procesar_vehiculos(
     results, excluidas = [], []
     gps_max_minutos = filtros.get("gps_max_minutos", 60)
     incluir_todas = filtros.get("incluir_todas_las_unidades", False)
+    # La API conserva las unidades en geocerca y solo reporta su nombre.
+    conservar_geocerca = filtros.get("conservar_unidades_en_geocerca", False)
     especiales = {str(x) for x in filtros.get("geocercas_especiales_ids") or []}
     for u in vehicles:
         unidad_id = str(u.get("id") or "")
@@ -1143,14 +1211,15 @@ def procesar_vehiculos(
             lat, lon = gps.get("latitude", ""), gps.get("longitude", "")
             coordenadas = f"{lat},{lon}" if lat != "" and lon != "" else ""
             motivo, detalle = "", ""
+            if geocerca_id in geocercas_excluidas:
+                geocerca = geocercas_excluidas[geocerca_id] or geocerca
             if gps_max_minutos is not None and (antiguedad is None or antiguedad > int(gps_max_minutos)):
                 motivo = "GPS SIN FECHA" if loc_time is None else "GPS VIEJO"
                 detalle = "GPS sin marca de tiempo" if loc_time is None else f"Antiguedad: {antiguedad} minutos"
-            elif geocerca_id in especiales:
+            elif geocerca_id in especiales and not conservar_geocerca:
                 motivo, detalle = "GEOCERCA ESPECIAL", "El ID esta configurado como geocerca especial"
-            elif geocerca_id in geocercas_excluidas:
+            elif geocerca_id in geocercas_excluidas and not conservar_geocerca:
                 motivo, detalle = "PATIO/GEOCERCA EXCLUIDA", "La geocerca pertenece a una etiqueta excluida"
-                geocerca = geocercas_excluidas[geocerca_id] or geocerca
             elif filtros.get("excluir_speed_cero_sin_ecu", True) and speed == 0 and not ecu:
                 motivo, detalle = "SPEED 0 SIN ECU", "speedMilesPerHour es 0 e isEcuSpeed es False"
             if motivo and not incluir_todas:
@@ -1582,14 +1651,16 @@ def generar_resultados_reporte(
             logging.exception("No se pudieron descargar las geometrias de geocercas")
             print("[Geocercas][ERROR] No se pudo descargar la geometria de las geocercas.")
             geometrias = None
+    conservar_geocerca = bool(filtros.get("conservar_unidades_en_geocerca", False))
     if geometrias:
-        results, dentro = excluir_por_coordenadas_en_geocerca(results, geometrias)
+        results, dentro = excluir_por_coordenadas_en_geocerca(results, geometrias, conservar_geocerca)
         excluidas.extend(dentro)
     if usar_logitrack:
         statuses_logitrack = consultar_logitrack(reporte["nombre"])
         results = enriquecer_con_logitrack(results, statuses_logitrack, now_mx, logitrack_settings)
         rescatadas, excluidas = rescatar_con_logitrack(
-            excluidas, statuses_logitrack, now_mx, logitrack_settings, geometrias
+            excluidas, statuses_logitrack, now_mx, logitrack_settings, geometrias,
+            conservar_geocerca,
         )
         results.extend(rescatadas)
     umbral_detenido = reporte.get("velocidad_detenido_mph")
@@ -1628,7 +1699,7 @@ def generar_resultados_reporte(
     if distancia_cercania and geometrias:
         results, cercanas = omitir_detenidas_cerca_de_geocerca(
             results, geometrias, float(distancia_cercania),
-            filtros.get("estados_omitir_cerca_geocerca"),
+            filtros.get("estados_omitir_cerca_geocerca"), conservar_geocerca,
         )
         excluidas.extend(cercanas)
     results = filtrar_contenido(results, reporte.get("contenido") or {})

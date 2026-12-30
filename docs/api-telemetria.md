@@ -24,8 +24,8 @@ código. Cualquier otro nombre responde 404 sin consultar Samsara.
 
 | Centro | Reglas |
 |---|---|
-| Con reporte propio que cruza Logitrack en `config/reportes.json` (hoy EC-05) | Las de ese reporte: Samsara + Logitrack, sus geocercas y umbrales. |
-| Todos los demás | Generales: solo Samsara y su historial; excluye las geocercas con la etiqueta del centro (como EC-05), las geocercas especiales de `filtros_base` (bases TDR, CEDIS) y las detenidas a 400 m de ellas; velocidad de 3 mph o menos pasa a historial para confirmar la detención. |
+| Con reporte propio que cruza Logitrack en `config/reportes.json` (hoy EC-05) | Las de ese reporte: Samsara + Logitrack, sus geocercas y umbrales (las unidades dentro de geocerca sí se entregan). |
+| Todos los demás | Generales: solo Samsara y su historial; las unidades dentro de las geocercas con la etiqueta del centro (como EC-05) o de las geocercas especiales de `filtros_base` (bases TDR, CEDIS) se entregan con `geocerca`; se omiten las detenidas afuera a 400 m o menos de ellas; velocidad de 3 mph o menos pasa a historial para confirmar la detención. |
 
 Los reportes que solo generan Excel (`Reporte Sayer`, `Reporte EC-02`) no se usan en la API.
 
@@ -41,10 +41,12 @@ Respuesta de un centro:
   "unidades": [
     {
       "unidad": "1939",
+      "placas": "52AK7F",
       "estatus": "DETENIDO",
       "tiempo_minutos": 1435,
       "coordenadas": {"latitud": 19.631638, "longitud": -99.17491},
       "ubicacion": "Avenida Independencia, Tultitlán, MEX, 54915",
+      "geocerca": null,
       "fecha_gps": "2026-10-05 11:29:41",
       "operador": {"id_operador": "LOZABN", "nombre": "ABNER URIEL LOZANO ALMAZAN", "telefono": "5512345676"},
       "bloqueo": {"estado": "BLOQUEADA", "fecha": "2026-10-05 11:28:12"}
@@ -53,23 +55,31 @@ Respuesta de un centro:
 }
 ```
 
-- `fecha` y `hora` son el momento del cálculo (hora de México).
+- `fecha` y `hora` son el momento del cálculo de estatus (hora de México). La ubicación puede
+  ser más reciente: ver `fecha_gps` y *Ubicación en vivo*.
 - `estatus` es solo `DETENIDO` o `RUTA`. Internamente, `REVISAR` y `RETEN` se entregan como
   `DETENIDO` y `TRAFICO LENTO` como `RUTA`; el detalle sigue en el Excel y el chat del reporte.
   Las unidades vienen ordenadas con las detenidas primero.
+- `placas` sale de `trc_licnum` en `tractorprofile` de TMW, buscando la unidad por su número
+  (`trc_number`, igual al nombre en Samsara). `null` si la unidad no está en TMW, no tiene placas
+  capturadas o TMW no responde. Usa el mismo catálogo en cache que `consultarUnidades`
+  (`TELEMETRIA_CACHE_UNIDADES_SEGUNDOS`, 600).
 - `tiempo_minutos` es el tiempo detenido; `null` en `RUTA` o si aún no se pudo calcular.
   Se busca en el historial GPS de Samsara (ventanas de 1, 3, 6, 12 y 24 h) el último punto en
   movimiento o lejos de la posición actual. Si en 24 h no hay ninguno, vale `1440`
   (detenida al menos 24 h).
-- `fecha_gps` es la hora de la lectura de donde salen las coordenadas (Samsara, o Logitrack si
-  la unidad se rescató con Logitrack). Una unidad apagada deja de reportar, así que en las
-  detenidas puede tener varios minutos o más: la posición sigue siendo la última conocida.
+- `fecha_gps` es la hora de la lectura de donde salen las coordenadas, `ubicacion` y `geocerca`
+  (la posición en vivo de Samsara, o Logitrack si la unidad se rescató con Logitrack). Una unidad
+  apagada deja de reportar, así que en las detenidas puede tener varios minutos o más: la
+  posición sigue siendo la última conocida.
 - `operador` es el conductor (no pasajero) más reciente que Samsara asignó a la unidad en las
   últimas 24 h; `null` si no hubo asignación. Su usuario en Samsara es el `mpp_id` de
   `manpowerprofile` en TMW, de donde salen el nombre completo y el `telefono`
   (`mpp_currentphone`, solo dígitos; algunos tienen 8 dígitos, sin lada). Si el usuario no existe
   en TMW, o TMW no responde, `nombre` es el usuario de Samsara y `telefono` es `null`. El
   catálogo de operadores se lee cada `TELEMETRIA_CACHE_UNIDADES_SEGUNDOS` (600).
+  Si Samsara responde 429 en la consulta de operadores y se agotan los reintentos (ver
+  *Límite de peticiones de Samsara*), ese centro sale con `operador` `null` en ese ciclo.
 - `bloqueo` es el paro de motor según el campo `unit_lock` de Logitrack:
   - `estado`: `BLOQUEADA` (`unit_lock` 1), `DESBLOQUEADA` (0) o `SIN DATO` (Logitrack no lo
     reporta o la unidad no está en Logitrack).
@@ -81,7 +91,33 @@ Respuesta de un centro:
     toma el bloqueo; el estatus sigue igual. Logitrack se consulta una vez para toda la flota
     cada `TELEMETRIA_CACHE_LOGITRACK_SEGUNDOS` (120). Si Logitrack no responde, todas quedan en
     `SIN DATO` y el estatus sale igual.
-- Las unidades omitidas por patio, geocerca o GPS viejo no aparecen, igual que en el reporte.
+- `geocerca` es el nombre de la geocerca de Samsara donde está la unidad (por ejemplo
+  `"TDR MEX1"`); `null` si no está en ninguna. Se toma la que reporta Samsara y, si no reporta,
+  se valida la coordenada contra el polígono de las geocercas del centro y las especiales.
+  Puede ser cualquier geocerca dada de alta en Samsara: bases TDR, patios y CEDIS, pero también
+  clientes, casetas o tramos de autopista (`"PLAZA DE COBRO LEON 120"`,
+  `"Aut. Atlacomulco - Guadalajara (Maxipista)"`), donde la unidad suele ir en ruta.
+  A diferencia del Excel y el chat del reporte, la API no omite las unidades en geocerca.
+- Siguen sin aparecer las unidades con GPS viejo (salvo EC-05 si Logitrack la cubre) y las
+  detenidas fuera de una geocerca a 400 m o menos de su borde (esperan afuera del patio).
+
+### Límite de peticiones de Samsara
+
+El refresco calcula varios centros a la vez (`TELEMETRIA_HILOS_REFRESCO`, 4) y Samsara limita las
+peticiones por segundo; la consulta de operadores es la que más lo dispara porque viene paginada
+(EC-01 llega a ~20 páginas). Las consultas de vehículos, etiquetas, geocercas y operadores que
+reciben 429 se reintentan hasta 5 veces (el historial GPS de `detenciones.py` no reintenta),
+esperando lo mayor entre el `Retry-After` de Samsara (llega en segundos con decimales, p. ej.
+`0.018`; máximo 60 s) y un backoff de 0, 2, 4, 8 y 16 s con variación aleatoria para que los hilos
+no reintenten juntos. En el peor caso una consulta tarda ~30 s más. Si aun así sigue en 429:
+
+- Operadores: el centro sale sin `operador` en ese ciclo y se recupera en el siguiente.
+- Vehículos o etiquetas: ese centro no se recalcula en ese ciclo (queda el cálculo anterior en
+  cache); una consulta directa sin cache vigente responde 502.
+- Geometría de geocercas (`/addresses`): el centro sale igual, pero sin validar geocerca por
+  coordenadas ni aplicar la regla de 400 m (`geocerca` queda solo con lo que reporta Samsara).
+
+En el log, `GET ... status=429` indica una consulta paginada que agotó los reintentos.
 
 | Código | Significado |
 |---|---|
@@ -91,7 +127,7 @@ Respuesta de un centro:
 | 404 | Algún centro operativo no existe en Samsara |
 | 422 | Más de 10 centros en una consulta |
 | 502 | Samsara no respondió (Logitrack caído no es error: se usa solo Samsara) |
-| 503 | El servidor no tiene claves configuradas |
+| 503 | El servidor no tiene claves configuradas, o hay más de `TELEMETRIA_MAX_CONEXIONES` (50) conexiones a la vez: reintente en unos segundos |
 
 ## Catálogo de unidades
 
@@ -136,11 +172,45 @@ documentación interactiva (`/docs`) está apagada salvo con `TELEMETRIA_DOCS=tr
 
 ## Rendimiento
 
-Calcular un centro tarda ~5–20 s (Samsara, Logitrack e historial GPS). Por eso la API recalcula
-en segundo plano los centros de `TELEMETRIA_CENTROS` (`TODOS` por defecto), de
-`TELEMETRIA_HILOS_REFRESCO` (4) en paralelo: los 8 centros tardan ~35 s. Las consultas responden
-al instante con el último cálculo; una consulta de un centro que se está calculando en ese momento
-espera el resultado nuevo.
+Medido el 2026-12-29 contra el servidor:
+
+| Consulta | Tiempo |
+|---|---|
+| Un centro, varios o `TODOS` (respuesta del cache) | 8–17 ms |
+| Calcular un centro chico (EC-02) | 10–20 s |
+| Calcular EC-05 (Logitrack e historial GPS) | hasta ~110 s |
+| Ciclo completo, 8 centros, 4 a la vez | ~2.5 min |
+
+Por eso la API recalcula en segundo plano los centros de `TELEMETRIA_CENTROS` (`TODOS` por
+defecto), de `TELEMETRIA_HILOS_REFRESCO` (4) en paralelo, y las consultas responden siempre con el
+último cálculo, sin esperar al que esté en curso:
+
+- Cálculo con menos de `TELEMETRIA_CACHE_SEGUNDOS` (420): se responde al momento.
+- Más viejo pero con menos de `TELEMETRIA_CACHE_MAXIMO_SEGUNDOS` (900): se responde al momento y
+  se recalcula aparte (si el refresco no lo está haciendo ya).
+- Sin cálculo (recién arrancado el servidor) o más viejo que el máximo: la consulta espera el
+  cálculo; si no se puede, responde 502.
+
+`TELEMETRIA_CACHE_SEGUNDOS` debe ser mayor que el refresco más lo que tarda el ciclo; con 120 el
+cálculo vencía antes de que llegara el siguiente y las consultas tardaban 10–110 s.
+
+### Ubicación en vivo
+
+El estatus y el tiempo detenido salen del cálculo (cada 3 min), pero la posición se actualiza
+aparte: cada `TELEMETRIA_GPS_SEGUNDOS` (30) la API lee de Samsara la última posición de toda la
+flota (una consulta de ~2 s) y, al responder, sustituye `coordenadas`, `ubicacion`, `geocerca` y
+`fecha_gps` de cada unidad cuya lectura en vivo sea más reciente que la del cálculo. Así la
+ubicación tiene como máximo ~30 s (más el retraso propio del GPS de Samsara) sin que la respuesta
+deje de ser inmediata.
+
+- La geocerca en vivo es la que reporta Samsara o, si no reporta, la geocerca de Samsara que
+  contiene la coordenada.
+- Las unidades cubiertas con Logitrack (GPS de Samsara viejo) conservan la posición de Logitrack.
+- Unidades con nombre repetido en Samsara (p. ej. dos `TT01`) no se actualizan en vivo.
+- El estatus no cambia con la posición en vivo: una unidad que arrancó hace un minuto puede seguir
+  como `DETENIDO` hasta el siguiente cálculo.
+- `/salud` muestra `segundos_desde_ultimo_gps`. Si la lectura en vivo falla, se usa la posición
+  del cálculo. Con `TELEMETRIA_GPS_SEGUNDOS=0` se desactiva.
 
 Los ciclos están alineados al reloj: empiezan en múltiplos de `TELEMETRIA_REFRESCO_SEGUNDOS` (180),
 es decir 12:00:00, 12:03:00 … 12:30:00, así que siempre hay un corte a las :00 y a las :30. Para
@@ -148,9 +218,31 @@ tener el corte de la hora o la media hora de todos los centros, consulte a parti
 El intervalo debe dividir 30 minutos (60, 120, 180, 300, 600…); si no, el log lo advierte al
 arrancar. El primer cálculo se hace al arrancar el servidor, sin esperar la marca.
 
-Si el refresco falla (por ejemplo, Samsara no responde) y el último cálculo tiene más de
-`TELEMETRIA_CACHE_SEGUNDOS` (300), la siguiente consulta recalcula en ese momento; si tampoco puede,
-responde 502. Nunca se sirve un estatus más viejo que ese límite.
+Si el refresco falla (por ejemplo, Samsara no responde), nunca se sirve un estatus más viejo que
+`TELEMETRIA_CACHE_MAXIMO_SEGUNDOS` (900): pasado ese límite la consulta recalcula en ese momento y,
+si tampoco puede, responde 502.
+
+### Concurrencia
+
+Medido el 2026-12-30 contra el servidor: clientes consultando sin pausa `EC-05`, `TODOS`, `EC-02`
+y `EC-01` durante 60 s, con un ciclo de refresco en medio. Las consultas salen del cache, así que
+no hacen peticiones a Samsara.
+
+| Clientes a la vez | Consultas/s | Mediana | p95 | Errores |
+|---|---|---|---|---|
+| 1 (una a una) | — | 8–30 ms | < 1 s durante el refresco | 0 |
+| 10 | ~190 | ~50 ms | ~80 ms | 0 |
+| 25 | ~130 | ~120 ms | 0.4–0.6 s | 0 |
+| 50 | ~180 | ~270 ms | ~0.5 s | 503 por `TELEMETRIA_MAX_CONEXIONES` |
+
+- Al llegar a `TELEMETRIA_MAX_CONEXIONES` el servidor rechaza al instante con 503 (en el log:
+  `Exceeded concurrency limit`) en lugar de volver lentas todas las consultas.
+- Con carga alta, las consultas que coinciden con el recálculo pueden tardar 2–8 s y algún centro
+  puede saltarse un ciclo; se sigue sirviendo su último cálculo (hasta 900 s).
+- Después de reiniciar el servidor, la primera consulta de un centro que todavía no tiene cálculo
+  espera a que termine (EC-05 hasta ~1 min).
+- Cada consulta escribe una línea en `api_telemetria.log` (5 archivos de 5 MB): unas 30 000
+  consultas llenan ~10 MB y rotan los archivos más viejos.
 
 ## Configuración
 
@@ -162,7 +254,9 @@ TELEMETRIA_HOST=127.0.0.1
 TELEMETRIA_PUERTO=8010
 TELEMETRIA_CENTROS=TODOS
 TELEMETRIA_REFRESCO_SEGUNDOS=180
-TELEMETRIA_CACHE_SEGUNDOS=300
+TELEMETRIA_CACHE_SEGUNDOS=420
+TELEMETRIA_CACHE_MAXIMO_SEGUNDOS=900
+TELEMETRIA_GPS_SEGUNDOS=30
 ```
 
 - `TELEMETRIA_API_KEYS`: una clave por consumidor (`nombre:clave`, separados por coma). Para

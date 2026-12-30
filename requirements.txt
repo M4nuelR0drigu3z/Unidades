@@ -9,6 +9,8 @@ python-dotenv==1.2.2
 python_dateutil==2.9.0.post0
 pytz==2025.2
 requests==2.33.1
+# Reintentos 429 de Samsara (backoff_jitter requiere urllib3 2.x).
+urllib3>=2.0,<3
 uvicorn==0.54.0
 xlrd==2.0.2
 XlsxWriter>=3.2.0,<4

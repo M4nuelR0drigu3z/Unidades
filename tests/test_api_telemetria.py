@@ -25,6 +25,8 @@ class ApiTelemetriaTests(unittest.TestCase):
         api._cache.clear()
         api._fallos.clear()
         api._bloqueados.clear()
+        api._gps_vivo.update(momento=None, por_unidad={})
+        api._geocercas_samsara["lista"] = []
         self.env = mock.patch.dict(os.environ, {"TELEMETRIA_API_KEY": "clave-prueba"})
         self.env.start()
         self.cliente = TestClient(api.app)
@@ -39,16 +41,60 @@ class ApiTelemetriaTests(unittest.TestCase):
         self.assertEqual(respuesta["total_unidades"], 4)
         self.assertEqual(respuesta["resumen"], {"detenido": 2, "ruta": 2, "bloqueado": 0})
         self.assertEqual(respuesta["unidades"][0], {
-            "unidad": "1939", "estatus": "DETENIDO", "tiempo_minutos": 1435,
+            "unidad": "1939", "placas": None, "estatus": "DETENIDO", "tiempo_minutos": 1435,
             "coordenadas": {"latitud": 19.631638, "longitud": -99.17491},
-            "ubicacion": "Avenida Independencia", "fecha_gps": None, "operador": None,
-            "bloqueo": {"estado": "SIN DATO", "fecha": None},
+            "ubicacion": "Avenida Independencia", "geocerca": None, "fecha_gps": None,
+            "operador": None, "bloqueo": {"estado": "SIN DATO", "fecha": None},
         })
         # TRAFICO LENTO avanza: el cliente lo recibe como RUTA, sin tiempo.
         self.assertEqual(respuesta["unidades"][2]["estatus"], "RUTA")
         self.assertIsNone(respuesta["unidades"][2]["tiempo_minutos"])
         self.assertIsNone(respuesta["unidades"][3]["tiempo_minutos"])
         self.assertIsNone(respuesta["unidades"][3]["coordenadas"])
+
+    def test_placas_de_tmw_por_numero_de_unidad(self):
+        placas = {"1939": "52AK7F", "2241": "18AB3C"}
+        respuesta = api.construir_respuesta_estatus("EC-05", FILAS, AHORA, placas=placas)
+        self.assertEqual(
+            [u["placas"] for u in respuesta["unidades"]], ["52AK7F", "18AB3C", None, None]
+        )
+
+    def test_placas_sin_tmw_quedan_vacias(self):
+        with mock.patch.object(
+            api.catalogo_unidades, "unidades_con_cache", side_effect=RuntimeError("sin SQL")
+        ):
+            self.assertEqual(api.placas_por_unidad(), {})
+        catalogo = [
+            {"unidad": "1939", "placas": "52AK7F"}, {"unidad": "ab12", "placas": "X1"},
+            {"unidad": "2002", "placas": ""},
+        ]
+        with mock.patch.object(api.catalogo_unidades, "unidades_con_cache", return_value=catalogo):
+            self.assertEqual(api.placas_por_unidad(), {"1939": "52AK7F", "AB12": "X1"})
+
+    def test_geocerca_con_nombre_o_null(self):
+        dentro = api.unidad_a_json({"Unidad": "2148", "Estatus": "RUTA", "Geocerca": " TDR MEX1 "})
+        self.assertEqual(dentro["geocerca"], "TDR MEX1")
+        for vacia in ({}, {"Geocerca": ""}, {"Geocerca": None}):
+            fuera = api.unidad_a_json({"Unidad": "1", "Estatus": "RUTA", **vacia})
+            self.assertIsNone(fuera["geocerca"])
+
+    def test_api_pide_conservar_unidades_en_geocerca(self):
+        capturado = {}
+
+        def generar(contexto, reporte, now_mx, enriquecer_google_sheets):
+            capturado.update(reporte)
+            return [], [], 0
+
+        with mock.patch.object(api.envio, "cargar_configuracion", return_value={"reportes": []}), \
+             mock.patch.object(api, "centros_samsara", return_value=["EC-10"]), \
+             mock.patch.object(api.envio, "preparar_contexto_samsara", return_value={}), \
+             mock.patch.object(api.envio, "generar_resultados_reporte", side_effect=generar), \
+             mock.patch.object(api.catalogo_unidades, "operadores_con_cache", return_value={}), \
+             mock.patch.object(api.catalogo_unidades, "unidades_con_cache", return_value=[]), \
+             mock.patch.object(api, "completar_bloqueo"):
+            api.calcular_estatus("EC-10")
+        self.assertTrue(capturado["filtros"]["conservar_unidades_en_geocerca"])
+        self.assertEqual(capturado["filtros"]["distancia_cercania_geocerca_metros"], 400)
 
     def test_cliente_solo_recibe_detenido_o_ruta(self):
         casos = {
@@ -330,6 +376,106 @@ class ApiTelemetriaTests(unittest.TestCase):
                 "/telemetria/consultarEstatus", headers={"X-API-Key": "clave-prueba"}
             )
         self.assertNotIn("viejo", respuesta.json())
+
+    def test_cache_vigente_no_espera_al_recalculo_en_curso(self):
+        # Caso real 2026-12-29: una consulta de EC-05 espero 110 s el refresco en curso.
+        api._cache["ec-05"] = (api.time.monotonic() - 60, {"centro_operativo": "EC-05"})
+        candado = api._candado("ec-05")
+        candado.acquire()  # el refresco en segundo plano esta calculando
+        try:
+            with mock.patch.object(api, "calcular_estatus") as calcular:
+                inicio = api.time.monotonic()
+                respuesta = api.obtener_estatus_con_cache("EC-05")
+                self.assertLess(api.time.monotonic() - inicio, 1)
+            calcular.assert_not_called()
+        finally:
+            candado.release()
+        self.assertEqual(respuesta, {"centro_operativo": "EC-05"})
+
+    def test_cache_vencido_reciente_se_entrega_y_recalcula_aparte(self):
+        api._cache["ec-05"] = (api.time.monotonic() - 500, {"viejo": True})  # 420 < 500 < 900
+        listo = api.threading.Event()
+
+        def calcular(centro):
+            listo.set()
+            return {"nuevo": True}
+
+        with mock.patch.object(api, "calcular_estatus", side_effect=calcular):
+            self.assertEqual(api.obtener_estatus_con_cache("EC-05"), {"viejo": True})
+            self.assertTrue(listo.wait(5))
+            for _ in range(50):  # el hilo guarda el resultado justo despues de calcular
+                if api._cache["ec-05"][1] == {"nuevo": True}:
+                    break
+                api.time.sleep(0.02)
+        self.assertEqual(api._cache["ec-05"][1], {"nuevo": True})
+
+    def test_cache_vencido_reciente_no_recalcula_si_ya_hay_calculo_en_curso(self):
+        api._cache["ec-05"] = (api.time.monotonic() - 500, {"viejo": True})
+        candado = api._candado("ec-05")
+        candado.acquire()
+        try:
+            with mock.patch.object(api.threading, "Thread") as hilo:
+                self.assertEqual(api.obtener_estatus_con_cache("EC-05"), {"viejo": True})
+            hilo.assert_not_called()
+        finally:
+            candado.release()
+
+    VEHICULOS_GPS = [
+        {"id": "1", "name": "1939", "gps": {
+            "time": "2026-10-05T17:31:10Z", "latitude": 19.70, "longitude": -99.20,
+            "reverseGeo": {"formattedLocation": "Cuautitlán, MEX"},
+            "address": {"id": "9", "name": "TDR MEX1"}}},
+        {"id": "2", "name": "2241", "gps": {
+            "time": "2026-10-05T17:31:00Z", "latitude": 19.6256, "longitude": -99.1648}},
+        {"id": "3", "name": "TT01", "gps": {"time": "2026-10-05T17:31:00Z", "latitude": 1, "longitude": 1}},
+        {"id": "4", "name": "tt01", "gps": {"time": "2026-10-05T17:31:00Z", "latitude": 2, "longitude": 2}},
+        {"id": "5", "name": "2002", "gps": {}},
+    ]
+
+    def test_gps_vivo_con_hora_de_mexico_geocerca_y_sin_nombres_repetidos(self):
+        api.guardar_geocercas_samsara([
+            {"name": "Patio Tultitlan", "geofence": {"circle": {
+                "latitude": 19.6256, "longitude": -99.1648, "radiusMeters": 80}}},
+            {"name": "Sin geometria", "geofence": {}},
+        ])
+        vivo = api.leer_gps_vivo(self.VEHICULOS_GPS, pytz.timezone("America/Mexico_City"))
+        self.assertEqual(sorted(vivo), ["1939", "2241"])
+        self.assertEqual(vivo["1939"]["fecha"], "2026-10-05 11:31:10")
+        self.assertEqual(vivo["1939"]["geocerca"], "TDR MEX1")
+        self.assertEqual(vivo["1939"]["ubicacion"], "Cuautitlán, MEX")
+        # Samsara sin address pero dentro del poligono.
+        self.assertEqual(vivo["2241"]["geocerca"], "Patio Tultitlan")
+        self.assertEqual(vivo["2241"]["ubicacion"], "")
+
+    def test_respuesta_con_ubicacion_en_vivo_solo_si_es_mas_reciente(self):
+        filas = [
+            {**FILAS[0], "Fecha GPS": AHORA.replace(minute=28)},  # calculo 11:28, vivo 11:31
+            {**FILAS[1], "Estatus Samsara Actual": "GPS VIEJO",  # cubierta con Logitrack
+             "Fecha Logitrack": AHORA.replace(minute=31, second=30), "Geocerca": "Andén 3"},
+        ]
+        cache = api.construir_respuesta_estatus("EC-05", filas, AHORA)
+        api._gps_vivo["por_unidad"] = api.leer_gps_vivo(
+            self.VEHICULOS_GPS, pytz.timezone("America/Mexico_City")
+        )
+        respuesta = api.aplicar_gps_vivo(cache)
+        nueva, logitrack = respuesta["unidades"]
+        self.assertEqual(nueva["fecha_gps"], "2026-10-05 11:31:10")
+        self.assertEqual(nueva["coordenadas"], {"latitud": 19.70, "longitud": -99.20})
+        self.assertEqual((nueva["ubicacion"], nueva["geocerca"]), ("Cuautitlán, MEX", "TDR MEX1"))
+        self.assertEqual(nueva["estatus"], "DETENIDO")  # el estatus sigue siendo del calculo
+        self.assertEqual(logitrack["fecha_gps"], "2026-10-05 11:31:30")
+        self.assertEqual(logitrack["geocerca"], "Andén 3")
+        # El cache no se modifica.
+        self.assertEqual(cache["unidades"][0]["ubicacion"], "Avenida Independencia")
+
+    def test_endpoint_y_salud_con_gps_en_vivo(self):
+        api._gps_vivo.update(
+            momento=api.time.monotonic() - 12,
+            por_unidad=api.leer_gps_vivo(self.VEHICULOS_GPS, pytz.timezone("America/Mexico_City")),
+        )
+        respuesta = self._consultar("clave-prueba").json()
+        self.assertEqual(respuesta["unidades"][0]["geocerca"], "TDR MEX1")
+        self.assertEqual(self.cliente.get("/salud").json()["segundos_desde_ultimo_gps"], 12)
 
     def _consultar(self, clave):
         with mock.patch.object(
